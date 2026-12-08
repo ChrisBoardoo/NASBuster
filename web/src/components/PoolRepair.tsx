@@ -10,7 +10,9 @@
 import { ArrowRight, Combine, Plug, RotateCcw, ScanSearch, ShieldAlert, Wrench } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { ApiError } from '../api/client'
 import {
+  type ReassembleResult,
   clearErrors,
   mountDegraded,
   reassemblePool,
@@ -39,20 +41,40 @@ interface PoolRepairProps {
   members: MemberView[]
   /** Seconds left, from the observed rate (null: no honest estimate yet). */
   secondsLeft: number | null
+  /** The disk list is loaded: a member without a disk really is not connected. */
+  known: boolean
   /** A fresh pool returned by an action. */
   onPool: (pool: Pool) => void
   /** Ask the row to poll now (an action started background work). */
   onRefresh: () => void
+  /** What a reassembly did: the row keeps it, this card goes away with the action. */
+  onOutcome: (outcome: ReassembleOutcome) => void
 }
 
-export function PoolRepair({ pool, kind, members, secondsLeft, onPool, onRefresh }: PoolRepairProps) {
+/** The end of a reassembly, for the notice the row shows once the card is gone. */
+export type ReassembleOutcome = { ok: true; result: ReassembleResult } | { ok: false; error: unknown }
+
+/** Services a failed reassembly left stopped (`params.stopped`): the pool they need is not back. */
+export function stoppedServices(error: unknown): string[] {
+  const list = error instanceof ApiError ? error.params.stopped : null
+  return Array.isArray(list) ? list.map(String) : []
+}
+
+export function StoppedServices({ error }: { error: unknown }) {
+  const { t } = useTranslation()
+  const services = stoppedServices(error)
+  if (services.length === 0) return null
+  return <Notice status="warn">{t('repair.reassemble.stoppedServices', { services: services.join(', '), count: services.length })}</Notice>
+}
+
+export function PoolRepair({ pool, kind, members, secondsLeft, known, onPool, onRefresh, onOutcome }: PoolRepairProps) {
   const status = pool.status
   if (!status || !kind) return null
   switch (kind) {
     case 'reassemble':
-      return <Reassemble pool={pool} members={members} onPool={onPool} onRefresh={onRefresh} />
+      return <Reassemble pool={pool} members={members} onPool={onPool} onOutcome={onOutcome} />
     case 'outOfService':
-      return <OutOfService pool={pool} members={members} />
+      return <OutOfService pool={pool} members={members} known={known} />
     case 'mountDegraded':
       return <MountDegraded pool={pool} onPool={onPool} />
     case 'resume':
@@ -97,12 +119,12 @@ function Reassemble({
   pool,
   members,
   onPool,
-  onRefresh,
+  onOutcome,
 }: {
   pool: Pool
   members: MemberView[]
   onPool: (pool: Pool) => void
-  onRefresh: () => void
+  onOutcome: (outcome: ReassembleOutcome) => void
 }) {
   const { t } = useTranslation()
   const errorMessage = useErrorMessage()
@@ -119,11 +141,14 @@ function Reassemble({
     setBusy(true)
     setError(null)
     try {
-      onPool(await reassemblePool(pool.name, typed))
+      const done = await reassemblePool(pool.name, typed)
+      // This card disappears with the broken array: the row says what was done.
+      onOutcome({ ok: true, result: done.result })
+      onPool(done.pool)
     } catch (caught) {
       setError(caught)
-      // A failure may have left the pool unmounted ("changed", helper.failed): read it again.
-      onRefresh()
+      // The row reads the pool again: a failure may have left it unmounted.
+      onOutcome({ ok: false, error: caught })
     } finally {
       setBusy(false)
     }
@@ -136,7 +161,7 @@ function Reassemble({
   }
 
   return (
-    <section className="flex flex-col gap-6">
+    <section className="flex flex-col gap-6" aria-label={t('repair.reassemble.title')}>
       <Notice status="crit" title={t('repair.reassemble.title')}>
         {t('repair.reassemble.body')}
       </Notice>
@@ -178,12 +203,13 @@ function Reassemble({
           <Notice status="warn" title={t('repair.reassemble.onlyIf')}>
             {t('repair.reassemble.cut')}
           </Notice>
-          <ConfirmName name={pool.name} value={typed} onChange={setTyped} />
+          <ConfirmName name={pool.name} value={typed} onChange={setTyped} autoFocus />
           {error !== null && (
             <Notice status="crit" assertive>
               <span className="text-foreground">{errorMessage(error)}</span>
             </Notice>
           )}
+          <StoppedServices error={error} />
           <div className="flex flex-wrap items-center gap-x-8 gap-y-2">
             <Button type="submit" busy={busy} disabled={!confirmed}>
               {busy ? t('repair.reassemble.working') : t('repair.reassemble.confirm')}
@@ -202,16 +228,20 @@ function Reassemble({
 const OUT_OF_SERVICE = ['missing_disks', 'roles', 'events_gap'] as const
 
 // Not every disk is back, or the disks disagree: nothing to click, only what to do.
-function OutOfService({ pool, members }: { pool: Pool; members: MemberView[] }) {
+function OutOfService({ pool, members, known }: { pool: Pool; members: MemberView[]; known: boolean }) {
   const { t } = useTranslation()
   const info = pool.status?.reassemble
   const key = OUT_OF_SERVICE.find((reason) => reason === info?.reason) ?? 'other'
-  const gone = members.filter((m) => m.disk === null)
+  // While the disk list loads, no member has its disk yet: none is known to be gone.
+  const gone = known ? members.filter((m) => m.disk === null) : []
   const missing = info ? Math.max(1, info.expected - info.members.length) : Math.max(1, gone.length)
+  const title = t(`repair.outOfService.${key}.title`, { count: missing })
 
+  // The card changes by itself as disks come back: its notice is a status, read out politely
+  // without stealing focus (no live region around it: it would be announced twice).
   return (
-    <section className="flex flex-col gap-5">
-      <Notice status="crit" title={t(`repair.outOfService.${key}.title`, { count: missing })}>
+    <section className="flex flex-col gap-5" aria-label={title}>
+      <Notice status="crit" title={title}>
         {t(`repair.outOfService.${key}.body`, { count: info?.eventsGap ?? 0 })}
       </Notice>
       {key === 'missing_disks' && gone.length > 0 && (
@@ -286,7 +316,7 @@ function MountDegraded({ pool, onPool }: { pool: Pool; onPool: (pool: Pool) => v
           <Notice status="warn" title={t('repair.degraded.onlyIf')}>
             {t('repair.degraded.risk')}
           </Notice>
-          <ConfirmName name={pool.name} value={typed} onChange={setTyped} />
+          <ConfirmName name={pool.name} value={typed} onChange={setTyped} autoFocus />
           {error !== null && (
             <Notice status="crit" assertive>
               <span className="text-foreground">{errorMessage(error)}</span>
@@ -314,8 +344,8 @@ function Resume({ pool, members, onPool }: { pool: Pool; members: MemberView[]; 
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
-  // Connected, yet missing from the pool: the disks that came back.
-  const back = members.filter((m) => m.disk !== null && m.state === 'missing')
+  // Connected, yet outside the pool: the disks that came back.
+  const back = members.filter((m) => m.state === 'outside')
   // Parity: md re-adds the disk from its bitmap, nothing is unmounted or cut.
   const md = Boolean(pool.status?.md)
 
@@ -378,14 +408,32 @@ function ReplacePrompt({ pool, members }: { pool: Pool; members: MemberView[] })
   const { t } = useTranslation()
   const missing = members.filter((m) => m.state === 'missing').length
   const failing = members.filter((m) => m.state === 'failing').length
+  // Plugged in, but the pool runs without it and cannot take it back as it is (a member a
+  // reassembly left out, a disk that no longer matches): not "missing", it is right there.
+  const outside = missing === 0 ? members.filter((m) => m.state === 'outside') : []
   return (
     <section className="flex flex-col gap-5">
       <Notice
         status="crit"
-        title={missing > 0 ? t('repair.replace.missingTitle', { count: missing }) : t('repair.replace.failingTitle', { count: Math.max(1, failing) })}
+        title={
+          missing > 0
+            ? t('repair.replace.missingTitle', { count: missing })
+            : outside.length > 0
+              ? t('repair.replace.outsideTitle', { count: outside.length })
+              : t('repair.replace.failingTitle', { count: Math.max(1, failing) })
+        }
       >
-        {t('repair.replace.body')}
+        {outside.length > 0 ? t('repair.replace.outsideBody') : t('repair.replace.body')}
       </Notice>
+      {outside.length > 0 && (
+        <ul className="flex flex-col gap-1 text-sm">
+          {outside.map((member) => (
+            <li key={member.id} className="font-semibold">
+              {memberLabel(member, t('common.unknown'))}
+            </li>
+          ))}
+        </ul>
+      )}
       <div>
         <ButtonLink href={replacePath(pool.name)} icon={<Icon icon={Wrench} />} iconEnd={<Icon icon={ArrowRight} />}>
           {t('repair.replace.cta')}

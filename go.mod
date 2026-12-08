@@ -2,7 +2,7 @@ module github.com/crosswax/nasbuster
 
 go 1.26.3
 
-toolchain go1.26.10
+toolchain go1.26.11
 
 require (
 	golang.org/x/crypto v0.57.0

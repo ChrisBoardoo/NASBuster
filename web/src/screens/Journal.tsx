@@ -32,6 +32,7 @@ const FILTERS: readonly { key: 'all' | 'warn' | 'error'; level?: JournalLevel }[
 const LEXICON = [
   'system.unclean_shutdown',
   'system.boot',
+  'system.config_restored',
   'pool.degraded',
   'pool.failed',
   'pool.reassemble',
@@ -203,6 +204,8 @@ function JournalEntry({ event }: { event: JournalEvent }) {
         : t('journal.subject.system')
 
   const lastAlive = event.code === 'system.unclean_shutdown' && typeof event.params.lastAlive === 'number' ? event.params.lastAlive : null
+  // A restore brings back the configuration, and this journal, of the day of the backup.
+  const savedAt = event.code === 'system.config_restored' && typeof event.params.savedAt === 'number' ? event.params.savedAt : null
 
   return (
     <li className="grid gap-x-6 gap-y-1 border-t border-border py-5 md:grid-cols-[12rem_1fr]">
@@ -225,6 +228,7 @@ function JournalEntry({ event }: { event: JournalEvent }) {
         <StatusLabel status={status} label={levelLabel} />
         <p className="mt-1 text-lg font-semibold tracking-tight">{title}</p>
         {lastAlive !== null && <p className="text-muted-foreground">{t('journal.lastAlive', { time: format.dateTime(lastAlive) })}</p>}
+        {savedAt !== null && <p className="text-muted-foreground">{t('journal.savedAt', { time: format.dateTime(savedAt) })}</p>}
         <p className="mt-1 flex flex-wrap gap-x-4 text-sm text-muted-foreground">
           <span className="break-all">{subject}</span>
           {has(`journal.codes.${event.code}.name`) && (

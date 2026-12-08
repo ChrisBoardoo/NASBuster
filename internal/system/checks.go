@@ -4,7 +4,10 @@ package system
 
 import (
 	"context"
+	"io/fs"
 	"math"
+	"path"
+	"strings"
 )
 
 // Status of a health check.
@@ -51,6 +54,9 @@ func (p *Prober) Checks(ctx context.Context) []Check {
 		checks = append(checks, c)
 	}
 	checks = append(checks, throttlingCheck(flags, ok), bootCheck(info.BootDevice))
+	if c, ok := p.desktopCheck(); ok {
+		checks = append(checks, c)
+	}
 	if p.ClockSynced != nil {
 		synced, known := p.ClockSynced()
 		checks = append(checks, clockCheck(synced, known))
@@ -98,6 +104,34 @@ func (p *Prober) usbPowerCheck() (Check, bool) {
 		return check("usbPower", StatusOK, "usbPower.full", params), true
 	}
 	return check("usbPower", StatusWarn, "usbPower.limited", params), true
+}
+
+// What systemd starts: the login manager of a desktop (Debian's display
+// managers all install this alias), and the target the system boots into.
+const (
+	unitDisplayManager = "etc/systemd/system/display-manager.service"
+	unitDefaultTarget  = "etc/systemd/system/default.target"
+)
+
+// desktopCheck warns when the system boots into a desktop. A desktop session
+// mounts removable USB disks by itself, read-write, behind NasBuster's back: a
+// foreign disk plugged in for an import, or a disk about to be erased. Seen on
+// the Pi 5 with Raspberry Pi OS "with desktop" written by mistake instead of
+// Lite: lightdm with automatic login, and twice the memory at rest. ok is
+// false when there is nothing to report: no display manager (Lite), a system
+// set to boot to the console, or links that cannot be read.
+func (p *Prober) desktopCheck() (Check, bool) {
+	dm, err := fs.ReadLink(p.FS, unitDisplayManager)
+	if err != nil {
+		return Check{}, false
+	}
+	// Without a link of its own, the system follows Debian's default, which
+	// is graphical.target.
+	if target, err := fs.ReadLink(p.FS, unitDefaultTarget); err == nil && path.Base(target) != "graphical.target" {
+		return Check{}, false
+	}
+	name := strings.TrimSuffix(path.Base(dm), ".service")
+	return check("desktop", StatusWarn, "desktop.present", map[string]any{"displayManager": name}), true
 }
 
 func check(id string, status Status, code string, params map[string]any) Check {

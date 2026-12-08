@@ -269,6 +269,16 @@ func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
 	return err
 }
 
+// PruneAudit deletes the entries older than before (unix) and says how many:
+// the audit log holds account names and IP addresses, kept 90 days (ADR-0034).
+func (s *Store) PruneAudit(ctx context.Context, before int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM audit_log WHERE ts < ?", before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // AuditList returns the newest entries first.
 func (s *Store) AuditList(ctx context.Context, limit int) ([]AuditEntry, error) {
 	rows, err := s.db.QueryContext(ctx,

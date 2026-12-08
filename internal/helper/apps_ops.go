@@ -413,9 +413,7 @@ func (o *Ops) appRemove(ctx context.Context, a AppRemoveArgs) (map[string]bool, 
 			return nil, err
 		}
 	}
-	unit := apps.JobUnit("app-" + a.Name)
-	o.try(ctx, "systemctl", "stop", unit)
-	o.try(ctx, "systemctl", "reset-failed", unit)
+	o.forgetUnit(ctx, apps.JobUnit("app-"+a.Name))
 	dir := apps.AppDir(a.Pool, a.Name)
 	if a.DeleteData && o.Files.Exists(dir) {
 		if err := o.check(ctx, "btrfs", "subvolume", "show", dir); err != nil {
@@ -595,9 +593,7 @@ func (o *Ops) engineRemove(ctx context.Context, a EngineRemoveArgs) (map[string]
 	_ = o.Files.Remove(dropIn)
 	_ = o.Files.Remove(path.Dir(dropIn))
 	o.try(ctx, "systemctl", "daemon-reload")
-	unit := apps.JobUnit(apps.EngineJob)
-	o.try(ctx, "systemctl", "stop", unit)
-	o.try(ctx, "systemctl", "reset-failed", unit)
+	o.forgetUnit(ctx, apps.JobUnit(apps.EngineJob))
 	if a.DeleteData && st.Pool != "" {
 		dir := apps.EngineDir(st.Pool)
 		if o.Files.Exists(dir) {

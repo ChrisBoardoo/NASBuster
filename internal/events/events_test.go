@@ -123,6 +123,61 @@ func TestBootsAndUncleanShutdowns(t *testing.T) {
 	}
 }
 
+// A configuration backup is taken while the daemon runs: restored on a new SD
+// card, in another boot, it must not report an abrupt stop of the old card,
+// which was shut down properly (P7, seen on the Pi 5).
+func TestRestoredDatabaseReportsNoAbruptStop(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.rec.Start(ctx, 0) // the old card: running, never stopped in the backup
+	savedAt := e.now.Add(-16 * time.Hour).Unix()
+
+	e.bootID = "boot-new-card"
+	e.rec.StartRestored(ctx, savedAt)
+	list := e.events(t)
+	if got := codes(list); len(got) != 3 || got[1] != "system.boot" || got[2] != "system.config_restored" {
+		t.Fatalf("after a restore = %v", got)
+	}
+	if r := list[0]; r.Level != "info" || r.Params["savedAt"] != float64(savedAt) || r.Time != e.now.Unix() {
+		t.Fatalf("restore entry = %+v", r)
+	}
+	// From then on, the boots are followed as usual: a power cut is reported.
+	e.bootID = "boot-after"
+	e.rec.Start(ctx, 0)
+	if got := codes(e.events(t)); len(got) != 5 || got[3] != "system.unclean_shutdown" {
+		t.Fatalf("power cut after a restore = %v", got)
+	}
+
+	// Restored in the boot of the backup itself: the boot is not listed twice.
+	e2 := newEnv(t)
+	e2.rec.Start(ctx, 0)
+	e2.rec.StartRestored(ctx, 0)
+	if got := codes(e2.events(t)); len(got) != 2 || got[0] != "system.boot" || got[1] != "system.config_restored" {
+		t.Fatalf("restored in the same boot = %v", got)
+	}
+	if p := e2.events(t)[0].Params; len(p) != 0 {
+		t.Fatalf("unknown save time must not be shown: %v", p)
+	}
+}
+
+// The boot id cannot be read when the restored database is loaded: the boot
+// state of the backup must still not turn into an abrupt stop one start later.
+func TestRestoredWithoutABootID(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.rec.Start(ctx, 0) // the old card, never stopped in the backup
+	boot := e.rec.Boot
+	e.rec.Boot = func() (string, time.Duration, bool) { return "", 0, false }
+	e.rec.StartRestored(ctx, 0)
+	e.rec.Boot = boot
+	e.bootID = "boot-later"
+	e.rec.Start(ctx, 0)
+	got := codes(e.events(t))
+	if len(got) != 3 || got[1] != "system.config_restored" || got[2] != "system.boot" {
+		t.Fatalf("restored without a boot id, then a new boot = %v", got)
+	}
+}
+
 func TestAlertTransitions(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

@@ -26,6 +26,11 @@ const (
 	simRepairTime   = 45 * time.Second
 )
 
+// simRepairCheckpoint is where md/sync_min stays when a member drops during a
+// repair, in sectors: md records it at its checkpoints (every 1/16 of the
+// array), not at the very sector it stopped at.
+const simRepairCheckpoint int64 = 2604590421
+
 type simReplace struct {
 	devid    int
 	disk     string // kernel name of the new disk
@@ -58,9 +63,12 @@ func (s *System) Fault(kind, id string) error {
 		s.setDevice(link, false)
 		for _, a := range p.arrays {
 			if contains(a.members, k) && !a.repair.IsZero() {
-				// md stops a repair when a member drops, and keeps where in
-				// md/sync_min (a third of the way here).
-				a.repair, a.syncMin = time.Time{}, "2604590421"
+				// md stops a repair when a member drops, and keeps its last
+				// checkpoint in md/sync_min (a third of the way here).
+				a.repair, a.syncMin = time.Time{}, simRepairCheckpoint
+			}
+			if a.recovery != nil && a.recovery.disk == k {
+				a.recovery = nil // the disk being rebuilt is gone: nothing left to rebuild
 			}
 		}
 		for _, pool := range p.pools {
@@ -170,15 +178,44 @@ func (p *poolSim) progress(pool *simPool) {
 	}
 	if pool.md != "" {
 		a := p.arrays[pool.md]
+		if a == nil || a.stopped {
+			return // nothing runs in a stopped array
+		}
 		if r := a.recovery; r != nil && now.Sub(r.started) >= simRecoveryTime {
-			a.members = append(a.members, r.disk)
+			if contains(a.members, r.disk) {
+				delete(a.out, r.disk) // a member left outside, rebuilt in its place
+			} else {
+				a.members = append(a.members, r.disk)
+			}
 			a.recovery = nil
 			pool.members = append([]string(nil), a.members...)
 		}
-		if !a.repair.IsZero() && now.Sub(a.repair) >= simRepairTime {
-			a.repair, a.syncMin = time.Time{}, "0"
+		// A repair stops at md/sync_max, and stays there. At its end, the
+		// kernel forgets the window, wherever the repair had started.
+		if !a.repair.IsZero() && now.Sub(a.repair) >= simRepairTime && a.syncMax == 0 {
+			if a.repairFrom == 0 {
+				a.unchecked = false
+			}
+			a.repair, a.repairFrom, a.syncMin = time.Time{}, 0, 0
 		}
 	}
+}
+
+// ParityUnchecked tells whether the array of a parity pool was assembled by
+// force and has not been repaired over its whole length since (tests). md
+// forgets where a repair started once it ends, so the product cannot see a
+// repair that skipped the start of the array: only the demo can.
+func (s *System) ParityUnchecked(pool string) bool {
+	p := s.sim
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sp := p.pools[pool]
+	if sp == nil {
+		return false
+	}
+	p.progress(sp)
+	a := p.arrays[sp.md]
+	return a != nil && a.unchecked
 }
 
 // show renders `btrfs filesystem show --raw` (formats from the lab).

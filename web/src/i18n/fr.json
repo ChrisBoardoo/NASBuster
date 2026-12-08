@@ -403,6 +403,7 @@
     "usbPower": "Alimentation USB",
     "throttling": "Bridage",
     "bootDevice": "Démarrage",
+    "desktop": "Bureau",
     "clock": "Horloge"
   },
   "checks": {
@@ -450,6 +451,9 @@
       "other": "Démarrage sur {{device}}.",
       "unknown": "Impossible de déterminer le périphérique de démarrage."
     },
+    "desktop": {
+      "present": "Ce système démarre un bureau ({{displayManager}})."
+    },
     "clock": {
       "synced": "À l'heure d'internet.",
       "not_synced": "Pas synchronisée avec l'heure d'internet.",
@@ -485,6 +489,9 @@
     },
     "bootDevice": {
       "sd_card": "Les cartes SD s'usent sous les écritures répétées. Ça fonctionne, mais démarrer sur un SSD USB est plus fiable sur la durée."
+    },
+    "desktop": {
+      "present": "NasBuster est fait pour Raspberry Pi OS Lite, sans bureau. Une session de bureau monte d'elle-même les disques USB, en écriture : un disque branché pour en copier les données, ou sur le point d'être effacé, pourrait être modifié sans que NasBuster le sache. Elle prend aussi environ deux fois plus de mémoire. Réinstalle avec Raspberry Pi OS Lite (64 bits), ou fais démarrer le système sans le bureau : sudo systemctl set-default multi-user.target, puis redémarre."
     },
     "clock": {
       "not_synced": "Un Pi n'a pas d'horloge sur pile : sans l'heure d'internet, il repart de l'heure de son dernier arrêt, et toutes les dates qu'il écrit (alertes, snapshots) sont fausses. Vérifie sa connexion réseau : l'horloge se règle seule quelques secondes après."
@@ -725,7 +732,7 @@
   "activity": {
     "eyebrow": "Activité",
     "title": "Activité.",
-    "intro": "Les {{count}} dernières actions enregistrées sur ce NAS, de la plus récente à la plus ancienne.",
+    "intro": "Les {{count}} dernières actions enregistrées sur ce NAS, de la plus récente à la plus ancienne. Les entrées sont gardées 90 jours, puis effacées.",
     "loadFailed": "Le journal d'activité n'a pas pu être chargé.",
     "empty": "Rien d'enregistré pour l'instant.",
     "columns": {
@@ -836,6 +843,12 @@
       },
       "journal": {
         "persistent": "A changé le réglage du journal système"
+      },
+      "audit": {
+        "purge": "A effacé les entrées de plus de 90 jours"
+      },
+      "initramfs": {
+        "update": "A refait l'image de démarrage (initramfs)"
       }
     },
     "scheduler": "Planificateur",
@@ -1392,7 +1405,7 @@
   "journal": {
     "settings": {
       "switch": "Garder le journal système après un redémarrage",
-      "on": "Gardé : après une coupure de courant, NasBuster peut encore lire ce que le système a vu juste avant.",
+      "on": "Gardé, 90 jours au plus : après une coupure de courant, NasBuster peut encore lire ce que le système a vu juste avant.",
       "off": "En mémoire seulement : perdu à chaque redémarrage (le réglage de Raspberry Pi OS).",
       "cost": "Mesuré sur un Pi 5 : environ 270 Mo écrits par jour. C'est peu pour un SSD ; sur une carte SD, ça l'use un peu plus.",
       "pending": "Enregistré : le changement s'applique au prochain démarrage du NAS.",
@@ -1418,10 +1431,12 @@
     "titles": {
       "system": {
         "boot": "Le NAS a démarré.",
-        "unclean_shutdown": "Le NAS s'était arrêté brutalement."
+        "unclean_shutdown": "Le NAS s'était arrêté brutalement.",
+        "config_restored": "La configuration a été restaurée depuis une sauvegarde."
       }
     },
     "lastAlive": "Dernier signe de vie : {{time}} (à 5 minutes près).",
+    "savedAt": "Configuration telle qu'elle était le {{time}} (à 5 minutes près).",
     "subject": {
       "system": "Système",
       "pool": "Pool {{name}}",
@@ -1457,6 +1472,11 @@
           "name": "Arrêt brutal",
           "what": "Le NAS s'est arrêté sans passer par un arrêt propre : coupure de courant, sous-tension, blocage ou prise débranchée. NasBuster s'en aperçoit au démarrage suivant ; le dernier signe de vie est donné à 5 minutes près.",
           "todo": "Vérifie l'alimentation (l'officielle : 27 W pour un Pi 5) et le hub des disques USB. Si ça se répète, branche le NAS sur un onduleur. Lance un scrub des pools qui étaient utilisés."
+        },
+        "config_restored": {
+          "name": "Configuration restaurée",
+          "what": "La configuration du NAS a été remplacée par une sauvegarde : utilisateurs, partages, réglages et ce journal reviennent tels qu'ils étaient au moment de la sauvegarde. Ce qui s'est passé entre la sauvegarde et la restauration n'est pas dans le journal.",
+          "todo": "Rien. Si le journal semble sauter des jours, c'est pour ça."
         },
         "space": {
           "name": "Carte SD presque pleine",
@@ -1776,6 +1796,7 @@
       "missing": "Absent",
       "failing": "Défaillant",
       "rebuilding": "En reconstruction",
+      "outside": "Branché, hors du pool",
       "failingCount_one": "Défaillant : {{formatted}} erreur",
       "failingCount_other": "Défaillant : {{formatted}} erreurs"
     },
@@ -1802,7 +1823,10 @@
       "failingTitle_one": "Un disque est défaillant : le pool n'a plus de filet de sécurité.",
       "failingTitle_other": "{{count}} disques sont défaillants : le pool n'a plus de filet de sécurité.",
       "body": "Tes fichiers restent lisibles, mais une panne de plus les ferait perdre. Remplace le disque par un disque vierge au moins aussi grand.",
-      "cta": "Remplacer un disque"
+      "cta": "Remplacer un disque",
+      "outsideTitle_one": "Un disque est branché, mais hors du pool : le pool n'a plus de filet de sécurité.",
+      "outsideTitle_other": "{{count}} disques sont branchés, mais hors du pool : le pool n'a plus de filet de sécurité.",
+      "outsideBody": "Le pool tourne sans lui, et NasBuster ne peut pas le reprendre tel quel. Tes fichiers restent lisibles, mais une panne de plus les ferait perdre. Remplace-le par un disque vierge au moins aussi grand."
     },
     "progress": {
       "replace": "Reconstruction sur le nouveau disque",
@@ -1866,7 +1890,17 @@
       "onlyIf": "Seulement quand tous les disques sont bien rebranchés",
       "cut": "Si un hub les a coupés, vérifie d'abord son alimentation. Ne débranche rien avant la fin de la vérification. Les fichiers en cours d'écriture au moment de la coupure peuvent être incomplets.",
       "confirm": "Réassembler maintenant",
-      "working": "Réassemblage…"
+      "working": "Réassemblage…",
+      "done": "Le pool est réassemblé.",
+      "doneBody": "La réparation de la parité, puis la vérification de chaque fichier, démarrent d'elles-mêmes ; cette page les montre. Ne débranche rien avant leur fin.",
+      "reAdded_one": "Un disque avait pris du retard et a été repris : il se remet à jour.",
+      "reAdded_other": "{{count}} disques avaient pris du retard et ont été repris : ils se remettent à jour.",
+      "leftOutTitle_one": "Le pool est réassemblé, mais un disque est resté dehors.",
+      "leftOutTitle_other": "Le pool est réassemblé, mais {{count}} disques sont restés dehors.",
+      "leftOutBody": "Le pool tourne sans lui, sans filet de sécurité. Cette page dit maintenant quoi faire : le reprendre, ou le remplacer. Ne débranche rien en attendant.",
+      "failedTitle": "Le réassemblage a échoué.",
+      "stoppedServices_one": "Arrêté pour le réassemblage, et toujours arrêté : {{services}}. Il a besoin de ce pool : une fois le pool revenu, redémarre le NAS pour le relancer.",
+      "stoppedServices_other": "Arrêtés pour le réassemblage, et toujours arrêtés : {{services}}. Ils ont besoin de ce pool : une fois le pool revenu, redémarre le NAS pour les relancer."
     },
     "outOfService": {
       "missing_disks": {
@@ -1909,7 +1943,8 @@
       "label": "Disque à remplacer",
       "healthyParity": "Sain : dans un pool à parité, on ne remplace qu'un disque absent ou défaillant.",
       "preventive": "Sain : le remplacer est préventif (par exemple après une alerte SMART).",
-      "missingHint": "Non branché : le nouveau disque prendra sa place."
+      "missingHint": "Non branché : le nouveau disque prendra sa place.",
+      "outsideHint": "Branché, mais le pool tourne sans lui : le nouveau disque prendra sa place."
     },
     "disk": {
       "title": "Quel nouveau disque ?",
@@ -2304,6 +2339,7 @@
     "replacesWhat": "Utilisateurs et mots de passe, partages et droits, protection, applications et réglages reviennent tels qu'ils étaient le {{date}}.",
     "sessionsEnd": "Toutes les sessions se ferment, celle-ci aussi.",
     "oldPassword": "Tu te reconnectes avec le mot de passe admin de la sauvegarde, pas celui d'aujourd'hui. Oublié ? « Mot de passe oublié ? » sur l'écran de connexion en choisit un nouveau avec le compte du Pi.",
+    "accountsGone": "Les utilisateurs créés après cette sauvegarde n'existent plus ensuite. Si Windows refuse alors le NAS sans demander de mot de passe, c'est qu'il a retenu l'un d'eux : retire ce NAS dans le Gestionnaire d'identification (Informations d'identification Windows).",
     "restarts": "Le service du NAS redémarre : cette page disparaît quelques secondes.",
     "copyLabel": "Copie à utiliser",
     "restoreConfirm": "Restaurer et redémarrer",
@@ -2322,6 +2358,7 @@
     "loginAgain": "Aller à la page de connexion",
     "restoredTitle": "Configuration restaurée.",
     "restoredBody": "Connecte-toi avec le mot de passe admin de la sauvegarde, pas celui que tu viens d'utiliser. Oublié ? Utilise « Mot de passe oublié ? » plus bas.",
+    "restoredWindows": "Si Windows refuse les partages sans demander de mot de passe, il a retenu un compte qui n'existe plus : retire ce NAS dans le Gestionnaire d'identification (Informations d'identification Windows), puis reconnecte-toi.",
     "origin": {
       "this": "Cette installation",
       "other": "Installation précédente",

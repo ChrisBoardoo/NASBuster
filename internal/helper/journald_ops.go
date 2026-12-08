@@ -5,6 +5,7 @@ package helper
 import (
 	"context"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -19,14 +20,26 @@ const JournaldDropIn = "/etc/systemd/journald.conf.d/60-cwnsb-persistent.conf"
 
 const journaldConf = "/etc/systemd/journald.conf"
 
-const journaldDropInContent = "# Managed by CrossWax NasBuster (ADR-0031): the system journal is kept across\n" +
-	"# reboots, to explain a failure afterwards. Turn it off in NasBuster's settings.\n" +
-	"[Journal]\nStorage=persistent\nSystemMaxUse=64M\n"
+const journaldDropInHeader = "# Managed by CrossWax NasBuster (ADR-0031): the system journal is kept across\n" +
+	"# reboots, to explain a failure afterwards. Turn it off in NasBuster's settings.\n"
+
+// Two caps, the first one reached applies: a size for the SD card, an age for
+// privacy (90 days, ADR-0034: the journal names accounts and addresses).
+const journaldDropInContent = journaldDropInHeader +
+	"# Kept 90 days at most, and 64 MB.\n" +
+	"[Journal]\nStorage=persistent\nSystemMaxUse=64M\nMaxRetentionSec=90day\n"
+
+// journaldDropInEarlier are the contents earlier versions wrote: still
+// NasBuster's file, brought up to date at the next start of the daemon.
+var journaldDropInEarlier = []string{
+	journaldDropInHeader + "[Journal]\nStorage=persistent\nSystemMaxUse=64M\n", // 0.1.0: no age limit
+}
 
 func (o *Ops) journalPersist(ctx context.Context, a JournalPersistArgs) (JournalPersistResult, *Error) {
 	var out JournalPersistResult
 	current, err := o.Files.ReadFile(JournaldDropIn)
-	ours := err == nil && string(current) == journaldDropInContent
+	upToDate := err == nil && string(current) == journaldDropInContent
+	ours := upToDate || (err == nil && slices.Contains(journaldDropInEarlier, string(current)))
 	if other := o.journaldStorageElsewhere(); other != "" {
 		out.ManagedBy = other
 		if ours && !a.Status {
@@ -40,7 +53,8 @@ func (o *Ops) journalPersist(ctx context.Context, a JournalPersistArgs) (Journal
 		return out, nil
 	}
 	out.Persistent = ours
-	if a.Status || a.Enabled == ours {
+	// An earlier content, still wanted: rewritten below, like a first time.
+	if a.Status || (a.Enabled == ours && (upToDate || !ours)) {
 		return out, nil
 	}
 	if a.Enabled {

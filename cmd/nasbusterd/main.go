@@ -190,7 +190,12 @@ func run(cfg config, logger *slog.Logger) error {
 	if state, err := scheduler.LoadState(ctx, st); err == nil {
 		lastAlive = state.LastAlertEval
 	}
-	journal.Start(ctx, lastAlive)
+	if restored {
+		// The restored state is the one of the backup: no abrupt stop to report (P7).
+		journal.StartRestored(ctx, lastAlive)
+	} else {
+		journal.Start(ctx, lastAlive)
+	}
 	defer journal.Stop(context.Background())
 	sched := &scheduler.Scheduler{Store: st, Helper: helperCl, Prober: prober, Notifier: alerts.NewNotifier(), Logger: logger,
 		ExportPath: exportPath, Events: journal, Boot: bootInfo}

@@ -5,7 +5,9 @@ package system
 import (
 	"context"
 	"encoding/binary"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/fstest"
 
@@ -127,6 +129,71 @@ func TestUSBPowerCheckAbsentWithoutFirmwareFlag(t *testing.T) {
 		if c.ID == "usbPower" {
 			t.Fatalf("unexpected usbPower check: %+v", c)
 		}
+	}
+}
+
+// link is a symbolic link of /etc/systemd/system, as systemd and the packages
+// write them.
+func link(target string) *fstest.MapFile {
+	return &fstest.MapFile{Data: []byte(target), Mode: fs.ModeSymlink | 0o777}
+}
+
+// Raspberry Pi OS "with desktop" written by mistake instead of Lite (seen on
+// the Pi 5): its session mounts USB disks by itself, so the report says so.
+func TestDesktopCheck(t *testing.T) {
+	const lightdm = "/lib/systemd/system/lightdm.service"
+	for name, tc := range map[string]struct {
+		displayManager, defaultTarget string
+		want                          string // display manager reported, "" for no check
+	}{
+		"Lite: the capture of the test Pi":    {"", "/lib/systemd/system/multi-user.target", ""},
+		"Lite, Debian's default target":       {"", "", ""},
+		"desktop image":                       {lightdm, "/lib/systemd/system/graphical.target", "lightdm"},
+		"desktop, no default.target link":     {lightdm, "", "lightdm"},
+		"another display manager":             {"/usr/lib/systemd/system/gdm.service", "graphical.target", "gdm"},
+		"desktop installed, boots to console": {lightdm, "/lib/systemd/system/multi-user.target", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newPi5(t)
+			root := p.FS.(fstest.MapFS)
+			if tc.displayManager != "" {
+				root[unitDisplayManager] = link(tc.displayManager)
+			}
+			if tc.defaultTarget != "" {
+				root[unitDefaultTarget] = link(tc.defaultTarget)
+			}
+			var got *Check
+			for _, c := range p.Checks(context.Background()) {
+				if c.ID == "desktop" {
+					got = &c
+				}
+			}
+			switch {
+			case tc.want == "" && got != nil:
+				t.Fatalf("unexpected desktop check: %+v", *got)
+			case tc.want != "" && got == nil:
+				t.Fatal("a desktop goes unreported")
+			case tc.want != "" && (got.Status != StatusWarn || got.Code != "desktop.present" || got.Params["displayManager"] != tc.want):
+				t.Fatalf("desktop = %+v", *got)
+			}
+		})
+	}
+}
+
+// The daemon reads the real root through os.DirFS: the links must be readable
+// that way too, not only in a fixture.
+func TestDesktopCheckReadsLinksOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "etc/systemd/system"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/lib/systemd/system/lightdm.service", filepath.Join(dir, filepath.FromSlash(unitDisplayManager))); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	p := &Prober{FS: os.DirFS(dir)}
+	c, ok := p.desktopCheck()
+	if !ok || c.Params["displayManager"] != "lightdm" {
+		t.Fatalf("desktop = %+v %v", c, ok)
 	}
 }
 

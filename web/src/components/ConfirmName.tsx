@@ -9,12 +9,15 @@ export function ConfirmName({
   value,
   onChange,
   word = false,
+  autoFocus = false,
 }: {
   name: string
   value: string
   onChange: (value: string) => void
   /** A word to type ("restore", "docker"), not a name: "Confirmed." once typed. */
   word?: boolean
+  /** The form just opened on a click: typing can start at once. */
+  autoFocus?: boolean
 }) {
   const { t } = useTranslation()
   const MARK = '\u0001'
@@ -34,6 +37,7 @@ export function ConfirmName({
       autoCapitalize="none"
       spellCheck={false}
       className="max-w-md"
+      autoFocus={autoFocus}
       value={value}
       onChange={(event) => onChange(event.target.value)}
       success={value === name ? (word ? t('wipe.confirmed') : t('repair.nameConfirmed')) : null}

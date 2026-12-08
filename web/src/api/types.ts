@@ -56,6 +56,7 @@ export type CheckId =
   | 'usbPower'
   | 'throttling'
   | 'bootDevice'
+  | 'desktop'
   | 'clock'
 
 export interface Check {

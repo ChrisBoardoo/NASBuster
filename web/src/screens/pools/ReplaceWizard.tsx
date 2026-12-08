@@ -90,7 +90,10 @@ export default function ReplaceWizard({ name }: { name: string }) {
   // Preselect the member that needs replacing (missing first, then failing).
   useEffect(() => {
     if (oldId || members.length === 0 || !disks.data) return
-    const pick = members.find((m) => m.state === 'missing') ?? members.find((m) => m.state === 'failing')
+    const pick =
+      members.find((m) => m.state === 'missing') ??
+      members.find((m) => m.state === 'outside') ??
+      members.find((m) => m.state === 'failing')
     if (pick) setOldId(pick.id)
   }, [members, oldId, disks.data])
 
@@ -228,7 +231,9 @@ function MemberStep({ pool, members, value, onChange }: { pool: Pool; members: M
                 ? t('replace.member.preventive')
                 : member.state === 'missing'
                   ? t('replace.member.missingHint')
-                  : null,
+                  : member.state === 'outside'
+                    ? t('replace.member.outsideHint')
+                    : null,
             disabled: blocked,
             // A disk still connected can blink, to find the one to pull among identical ones.
             action: member.state !== 'missing' ? <LocateDisk diskId={member.id} /> : undefined,
@@ -243,7 +248,14 @@ function MemberStep({ pool, members, value, onChange }: { pool: Pool; members: M
 
 function MemberState({ member }: { member: MemberView }) {
   const { t } = useTranslation()
-  const status = member.state === 'ok' ? 'ok' : member.state === 'missing' || member.state === 'failing' ? 'crit' : 'info'
+  const status =
+    member.state === 'ok'
+      ? 'ok'
+      : member.state === 'missing' || member.state === 'failing'
+        ? 'crit'
+        : member.state === 'outside'
+          ? 'warn'
+          : 'info'
   return <StatusLabel status={status} label={t(`repair.member.${member.state}`)} />
 }
 

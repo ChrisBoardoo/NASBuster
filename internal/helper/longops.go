@@ -69,9 +69,7 @@ func (o *Ops) startExclusivePoolJob(ctx context.Context, job string, cmd []strin
 // pool was destroyed).
 func (o *Ops) stopPoolJobs(ctx context.Context, pool string) {
 	for _, kind := range []string{apps.ScrubJob, apps.BalanceJob, apps.ReplaceJob, apps.ResyncJob} {
-		unit := apps.JobUnit(apps.PoolJob(kind, pool))
-		o.try(ctx, "systemctl", "stop", unit)
-		o.try(ctx, "systemctl", "reset-failed", unit)
+		o.forgetUnit(ctx, apps.JobUnit(apps.PoolJob(kind, pool)))
 	}
 }
 

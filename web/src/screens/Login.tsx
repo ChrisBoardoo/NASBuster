@@ -112,7 +112,10 @@ export default function Login() {
             {restored ? (
               <>
                 <Notice status="ok" title={t('backup.restoredTitle')}>
-                  {t('backup.restoredBody')}
+                  <span className="flex flex-col gap-2">
+                    <span>{t('backup.restoredBody')}</span>
+                    <span>{t('backup.restoredWindows')}</span>
+                  </span>
                 </Notice>
                 {restored.conflicts.length > 0 && <ConflictList conflicts={restored.conflicts} />}
               </>

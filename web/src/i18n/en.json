@@ -403,6 +403,7 @@
     "usbPower": "USB power",
     "throttling": "Throttling",
     "bootDevice": "Boot device",
+    "desktop": "Desktop",
     "clock": "Clock"
   },
   "checks": {
@@ -450,6 +451,9 @@
       "other": "Booting from {{device}}.",
       "unknown": "Couldn't determine the boot device."
     },
+    "desktop": {
+      "present": "This system starts a desktop ({{displayManager}})."
+    },
     "clock": {
       "synced": "Set by internet time.",
       "not_synced": "Not synchronized with internet time.",
@@ -485,6 +489,9 @@
     },
     "bootDevice": {
       "sd_card": "SD cards wear out under constant writes. It works, but booting from a USB SSD is more reliable in the long run."
+    },
+    "desktop": {
+      "present": "NasBuster is made for Raspberry Pi OS Lite, without a desktop. A desktop session mounts USB disks by itself, in write mode: a disk plugged in to copy its data, or one about to be erased, could be changed without NasBuster knowing. It also takes about twice the memory. Reinstall with Raspberry Pi OS Lite (64-bit), or make the system start without the desktop: sudo systemctl set-default multi-user.target, then restart."
     },
     "clock": {
       "not_synced": "A Pi has no battery-backed clock: without internet time, it restarts from the time of its last shutdown, and every date it writes (alerts, snapshots) is wrong. Check its network connection; the clock sets itself a few seconds later."
@@ -725,7 +732,7 @@
   "activity": {
     "eyebrow": "Activity",
     "title": "Activity.",
-    "intro": "The last {{count}} actions recorded on this NAS, newest first.",
+    "intro": "The last {{count}} actions recorded on this NAS, newest first. Entries are kept 90 days, then deleted.",
     "loadFailed": "The activity log couldn't be loaded.",
     "empty": "Nothing recorded yet.",
     "columns": {
@@ -836,6 +843,12 @@
       },
       "journal": {
         "persistent": "Changed the system journal setting"
+      },
+      "audit": {
+        "purge": "Deleted the entries older than 90 days"
+      },
+      "initramfs": {
+        "update": "Rebuilt the boot image (initramfs)"
       }
     },
     "scheduler": "Scheduler",
@@ -1392,7 +1405,7 @@
   "journal": {
     "settings": {
       "switch": "Keep the system journal after a restart",
-      "on": "Kept: after a power cut, NasBuster can still read what the system saw just before.",
+      "on": "Kept, for 90 days at most: after a power cut, NasBuster can still read what the system saw just before.",
       "off": "In memory only: lost at every restart (the Raspberry Pi OS default).",
       "cost": "Measured on a Pi 5: about 270 MB written per day. Little for an SSD; on an SD card, it adds some wear.",
       "pending": "Saved: it applies at the next start of the NAS.",
@@ -1418,10 +1431,12 @@
     "titles": {
       "system": {
         "boot": "The NAS started.",
-        "unclean_shutdown": "The NAS had stopped abruptly."
+        "unclean_shutdown": "The NAS had stopped abruptly.",
+        "config_restored": "The configuration was restored from a backup."
       }
     },
     "lastAlive": "Last sign of life: {{time}} (within 5 minutes).",
+    "savedAt": "Configuration as it was on {{time}} (within 5 minutes).",
     "subject": {
       "system": "System",
       "pool": "Pool {{name}}",
@@ -1457,6 +1472,11 @@
           "name": "Abrupt stop",
           "what": "The NAS stopped without a proper shutdown: power cut, under-voltage, freeze, or a pulled plug. NasBuster notices it at the next start; the last sign of life is accurate to within 5 minutes.",
           "todo": "Check the power supply (the official one: 27 W for a Pi 5) and the hub of the USB disks. If it happens again, plug the NAS into a UPS. Run a scrub of the pools that were in use."
+        },
+        "config_restored": {
+          "name": "Configuration restored",
+          "what": "The configuration of the NAS was replaced by a backup: users, shares, settings and this journal come back as they were when the backup was made. What happened between the backup and the restore is not in the journal.",
+          "todo": "Nothing. If the journal seems to skip some days, this is why."
         },
         "space": {
           "name": "SD card nearly full",
@@ -1776,6 +1796,7 @@
       "missing": "Missing",
       "failing": "Failing",
       "rebuilding": "Being rebuilt",
+      "outside": "Connected, outside the pool",
       "failingCount_one": "Failing: {{formatted}} error",
       "failingCount_other": "Failing: {{formatted}} errors"
     },
@@ -1802,7 +1823,10 @@
       "failingTitle_one": "A disk is failing: the pool has no safety net.",
       "failingTitle_other": "{{count}} disks are failing: the pool has no safety net.",
       "body": "Your files can still be read, but one more failure would lose them. Replace the disk with a blank one at least as big.",
-      "cta": "Replace a disk"
+      "cta": "Replace a disk",
+      "outsideTitle_one": "A disk is plugged in, but outside the pool: the pool has no safety net.",
+      "outsideTitle_other": "{{count}} disks are plugged in, but outside the pool: the pool has no safety net.",
+      "outsideBody": "The pool runs without it, and NasBuster can't take it back as it is. Your files can still be read, but one more failure would lose them. Replace it with a blank disk at least as big."
     },
     "progress": {
       "replace": "Rebuilding onto the new disk",
@@ -1866,7 +1890,17 @@
       "onlyIf": "Only once every disk is firmly plugged back",
       "cut": "If a hub cut them, check its power supply first. Unplug nothing until the check is over. Files that were being written at the moment of the cut may be incomplete.",
       "confirm": "Reassemble now",
-      "working": "Reassembling…"
+      "working": "Reassembling…",
+      "done": "The pool is reassembled.",
+      "doneBody": "The parity repair, then a check of every file, start by themselves; this page shows them. Unplug nothing until they are over.",
+      "reAdded_one": "A disk had fallen behind and was taken back: it catches up now.",
+      "reAdded_other": "{{count}} disks had fallen behind and were taken back: they catch up now.",
+      "leftOutTitle_one": "The pool is reassembled, but a disk stayed outside.",
+      "leftOutTitle_other": "The pool is reassembled, but {{count}} disks stayed outside.",
+      "leftOutBody": "The pool runs without it, with no safety net. This page now says what to do: take it back, or replace it. Unplug nothing meanwhile.",
+      "failedTitle": "The reassembly failed.",
+      "stoppedServices_one": "Stopped for the reassembly, and still stopped: {{services}}. It needs this pool: once the pool is back, restart the NAS to start it again.",
+      "stoppedServices_other": "Stopped for the reassembly, and still stopped: {{services}}. They need this pool: once the pool is back, restart the NAS to start them again."
     },
     "outOfService": {
       "missing_disks": {
@@ -1909,7 +1943,8 @@
       "label": "Disk to replace",
       "healthyParity": "Healthy: in a parity pool, only a missing or failing disk can be replaced.",
       "preventive": "Healthy: replacing it is preventive (for example after a SMART warning).",
-      "missingHint": "Not connected: the new disk will take its place."
+      "missingHint": "Not connected: the new disk will take its place.",
+      "outsideHint": "Connected, but the pool runs without it: the new disk will take its place."
     },
     "disk": {
       "title": "Which new disk?",
@@ -2304,6 +2339,7 @@
     "replacesWhat": "Users and their passwords, shares and their access, protection, apps and settings come back as they were on {{date}}.",
     "sessionsEnd": "Every session ends, this one too.",
     "oldPassword": "You log in again with the admin password of the backup, not today's. Forgotten? \"Forgot password?\" on the sign-in screen sets a new one with the Pi's account.",
+    "accountsGone": "Users created after this backup no longer exist afterwards. If Windows then refuses the NAS without asking for a password, it remembered one of them: remove this NAS in Credential Manager (Windows Credentials).",
     "restarts": "The NAS service restarts: this page is gone for a few seconds.",
     "copyLabel": "Copy to use",
     "restoreConfirm": "Restore and restart",
@@ -2322,6 +2358,7 @@
     "loginAgain": "Go to the login page",
     "restoredTitle": "Configuration restored.",
     "restoredBody": "Log in with the admin password the backup had, not the one you used just now. Forgotten? Use \"Forgot password?\" below.",
+    "restoredWindows": "If Windows refuses the shares without asking for a password, it remembered an account that no longer exists: remove this NAS in Credential Manager (Windows Credentials), then connect again.",
     "origin": {
       "this": "This installation",
       "other": "Previous installation",

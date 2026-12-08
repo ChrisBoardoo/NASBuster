@@ -417,10 +417,26 @@ export async function resumePool(name: string): Promise<Pool> {
   return normalizePool(res.pool)
 }
 
-/** Restarts a parity pool whose disks all came back (ADR-0032). 409 storage.cannot_reassemble. */
-export async function reassemblePool(name: string, confirm: string): Promise<Pool> {
-  const res = await request<PoolResponse>('POST', `/storage/pools/${seg(name)}/reassemble`, { body: { confirm } })
-  return normalizePool(res.pool)
+/** What a reassembly did, by member partition (kernel names: "sdc1"). */
+export interface ReassembleResult {
+  /** Left out by the forced assembly, then taken back: they catch up now. */
+  reAdded: string[]
+  /** Left out, and still out: the pool runs without them. */
+  leftOut: string[]
+}
+
+/**
+ * Restarts a parity pool whose disks all came back (ADR-0032). 409 storage.cannot_reassemble;
+ * a failure after the unmount names the services it left stopped (`params.stopped`).
+ */
+export async function reassemblePool(name: string, confirm: string): Promise<{ pool: Pool; result: ReassembleResult }> {
+  const res = await request<PoolResponse & { reassemble?: Partial<ReassembleResult> | null }>(
+    'POST',
+    `/storage/pools/${seg(name)}/reassemble`,
+    { body: { confirm } },
+  )
+  const names = (list: unknown) => (Array.isArray(list) ? list.map(String) : [])
+  return { pool: normalizePool(res.pool), result: { reAdded: names(res.reassemble?.reAdded), leftOut: names(res.reassemble?.leftOut) } }
 }
 
 /** Stops a running scrub; btrfs keeps its progress (status "aborted"). 409 storage.scrub_not_running. */

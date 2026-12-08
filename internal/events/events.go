@@ -150,11 +150,39 @@ func (r *Recorder) prune(ctx context.Context, now time.Time) {
 // being stopped: a power cut, an under-voltage, a freeze. lastAlive is when
 // the previous run was last seen working (unix), 0 if unknown.
 func (r *Recorder) Start(ctx context.Context, lastAlive int64) {
+	r.start(ctx, lastAlive, false)
+}
+
+// StartRestored is Start for a database that was just restored from a backup
+// (ADR-0014). A backup is taken while the daemon runs: it never holds a clean
+// stop, and its boot is not this one, so Start would report an abrupt stop
+// that never happened. The boot is recorded, then the restore itself, which
+// explains the hole in the journal: savedAt is when the restored configuration
+// was last seen working (unix), 0 if unknown.
+func (r *Recorder) StartRestored(ctx context.Context, savedAt int64) {
+	r.start(ctx, savedAt, true)
+}
+
+func (r *Recorder) start(ctx context.Context, lastAlive int64, restored bool) {
 	if r == nil || r.Store == nil {
 		return
 	}
+	if restored {
+		params := map[string]any{}
+		if lastAlive > 0 {
+			params["savedAt"] = lastAlive
+		}
+		defer r.Record(ctx, store.Event{Level: "info", Code: "system.config_restored", Subject: "system", Source: SourceSystem, Params: params})
+	}
 	id, up, ok := r.boot()
 	if !ok {
+		if restored {
+			// The boot cannot be told now: at least, the boot state of the
+			// backup must not be read as an abrupt stop at a later start.
+			if err := r.Store.SetSetting(ctx, bootKey, bootState{}); err != nil {
+				r.logger().Error("event journal: cannot forget the boot of the backup", "err", err)
+			}
+		}
 		return
 	}
 	var prev bootState
@@ -165,7 +193,7 @@ func (r *Recorder) Start(ctx context.Context, lastAlive int64) {
 	if prev.BootID != id {
 		// Both are dated at the boot, which may be long before the daemon
 		// starts (first install): the stop came before it, the boot listed after.
-		if prev.BootID != "" && !prev.CleanStop {
+		if prev.BootID != "" && !prev.CleanStop && !restored {
 			params := map[string]any{}
 			if lastAlive > 0 {
 				params["lastAlive"] = lastAlive

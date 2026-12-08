@@ -126,6 +126,123 @@ func TestHourlySnapshotsAndRetention(t *testing.T) {
 	}
 }
 
+// The audit log names accounts and IP addresses: kept 90 days, purged once a
+// day (ADR-0034).
+func TestAuditKeptNinetyDays(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	day := 24 * time.Hour
+	for _, e := range []store.AuditEntry{
+		{TS: f.clock.Add(-100 * day).Unix(), Actor: "admin", Action: "auth.login", Result: "ok", RemoteAddr: "192.168.1.20"},
+		{TS: f.clock.Add(-89 * day).Unix(), Actor: "admin", Action: "share.create", Target: "photos", Result: "ok", RemoteAddr: "192.168.1.20"},
+		{TS: f.clock.Add(-time.Hour).Unix(), Actor: "admin", Action: "auth.logout", Result: "ok", RemoteAddr: "192.168.1.20"},
+	} {
+		if err := f.st.Audit(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actions := func() []string {
+		t.Helper()
+		list, err := f.st.AuditList(ctx, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range list {
+			out = append(out, e.Action)
+		}
+		return out
+	}
+
+	if r := f.sched.Tick(ctx); r.AuditPurged != 1 {
+		t.Fatalf("first pass purged %d entries, errors %v", r.AuditPurged, r.Errors)
+	}
+	got := actions()
+	if slices.Contains(got, "auth.login") || !slices.Contains(got, "share.create") || !slices.Contains(got, "auth.logout") {
+		t.Fatalf("after the purge = %v", got)
+	}
+	if !slices.Contains(got, "audit.purge") {
+		t.Fatalf("the purge is not in the audit log: %v", got)
+	}
+	// Once a day, not every minute.
+	f.clock = f.clock.Add(time.Minute)
+	if err := f.st.Audit(ctx, store.AuditEntry{TS: f.clock.Add(-200 * day).Unix(), Actor: "admin", Action: "old.entry", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.sched.Tick(ctx); r.AuditPurged != 0 || !slices.Contains(actions(), "old.entry") {
+		t.Fatalf("a minute later: purged %d", r.AuditPurged)
+	}
+	// Two days later, the entry of 89 days ago has passed 90.
+	f.clock = f.clock.Add(2 * day)
+	if r := f.sched.Tick(ctx); r.AuditPurged != 2 {
+		t.Fatalf("two days later purged %d entries, errors %v", r.AuditPurged, r.Errors)
+	}
+	if got := actions(); slices.Contains(got, "share.create") || slices.Contains(got, "old.entry") || !slices.Contains(got, "auth.logout") {
+		t.Fatalf("two days later = %v", got)
+	}
+}
+
+// A Pi has no battery-backed clock. Booted with a clock far in the future and
+// no network yet, "older than 90 days" would cover last week's entries, gone
+// for good: nothing is purged until network time has set the clock.
+func TestAuditNotPurgedOnAClockNotSet(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	day := 24 * time.Hour
+	real := f.clock
+	if err := f.st.Audit(ctx, store.AuditEntry{TS: real.Add(-7 * day).Unix(), Actor: "admin", Action: "last.week", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Audit(ctx, store.AuditEntry{TS: real.Add(-100 * day).Unix(), Actor: "admin", Action: "old.entry", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	synced, known := false, true
+	f.sched.Prober = system.New(fx.Parse([]byte("-- etc/hostname --\npi\n")), sysexec.NewFake())
+	f.sched.Prober.ClockSynced = func() (bool, bool) { return synced, known }
+	has := func(action string) bool {
+		t.Helper()
+		list, err := f.st.AuditList(ctx, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(list, func(e store.AuditEntry) bool { return e.Action == action })
+	}
+
+	f.clock = real.Add(400 * day) // the clock starts a year ahead
+	if r := f.sched.Tick(ctx); r.AuditPurged != 0 || !has("last.week") || !has("old.entry") {
+		t.Fatalf("purged %d entries on a clock that is not set", r.AuditPurged)
+	}
+	// Not known either way: the same caution.
+	known = false
+	f.clock = f.clock.Add(time.Minute)
+	if r := f.sched.Tick(ctx); r.AuditPurged != 0 || !has("last.week") {
+		t.Fatalf("purged %d entries on a clock of unknown state", r.AuditPurged)
+	}
+	// Network time sets the clock: the purge runs at the next pass, with the real date.
+	synced, known = true, true
+	f.clock = real.Add(2 * time.Minute)
+	if r := f.sched.Tick(ctx); r.AuditPurged != 1 || !has("last.week") || has("old.entry") {
+		t.Fatalf("clock set: purged %d entries, errors %v", r.AuditPurged, r.Errors)
+	}
+
+	// A purge once dated in the future must not hold the next ones back.
+	state, err := LoadState(ctx, f.st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.LastAuditPurge = real.Add(400 * day).Unix()
+	if err := f.st.SetSetting(ctx, StateKey, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Audit(ctx, store.AuditEntry{TS: real.Add(-200 * day).Unix(), Actor: "admin", Action: "older.entry", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	f.clock = real.Add(3 * time.Minute)
+	if r := f.sched.Tick(ctx); r.AuditPurged != 1 || has("older.entry") {
+		t.Fatalf("last purge in the future: purged %d entries", r.AuditPurged)
+	}
+}
+
 func TestDisabledSnapshots(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -380,6 +497,9 @@ func hubCut(t *testing.T) (*fixture, func() storage.PoolStatus) {
 	if err := f.hc.Call(ctx, helper.OpPoolReassemble, helper.PoolReassembleArgs{Name: "tank", Confirm: "tank"}, nil); err != nil {
 		t.Fatal(err)
 	}
+	if !f.demo.ParityUnchecked("tank") {
+		t.Fatal("a forced assembly must leave the parity to repair")
+	}
 	return f, status
 }
 
@@ -430,6 +550,9 @@ func TestParityRepairBeforeTheScrub(t *testing.T) {
 	if st = status(); st.ResyncNeeded || st.RepairNeeded || st.Health != storage.HealthOK {
 		t.Fatalf("after the scrub = %+v", st)
 	}
+	if f.demo.ParityUnchecked("tank") {
+		t.Fatal("the pool is healthy, but its parity was never repaired over the whole array")
+	}
 }
 
 // A member that drops during the repair stops it (md keeps where in
@@ -470,6 +593,11 @@ func TestParityRepairAfterAMemberDrops(t *testing.T) {
 	}
 	if st := status(); st.RepairNeeded || st.MD.Interrupted {
 		t.Fatalf("repaired = %+v md=%+v", st, st.MD)
+	}
+	// md forgets where a repair started once it ends: only the demo knows that
+	// this one covered the whole array, and not just what followed sync_min.
+	if f.demo.ParityUnchecked("tank") {
+		t.Fatal("the repair is settled, but it did not start at the beginning of the array")
 	}
 }
 

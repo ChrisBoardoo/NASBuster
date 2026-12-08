@@ -30,7 +30,9 @@ import {
   backgroundWork,
   estimateSecondsLeft,
   isRebuilding,
+  memberLabel,
   memberViews,
+  membersOfPartitions,
   repairKind,
 } from '../lib/repair'
 import { useFormat } from '../lib/useFormat'
@@ -41,7 +43,7 @@ import { diskTitle } from './DiskRow'
 import { Icon } from './Icon'
 import { Meter } from './Meter'
 import { Notice } from './Notice'
-import { PoolRepair } from './PoolRepair'
+import { PoolRepair, type ReassembleOutcome, StoppedServices } from './PoolRepair'
 import { StatusLabel } from './StatusLabel'
 import { PosterNumber } from './Typography'
 
@@ -85,6 +87,7 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
   )
   const [pollEpoch, setPollEpoch] = useState(0)
   const [timedOut, setTimedOut] = useState(false)
+  const [outcome, setOutcome] = useState<ReassembleOutcome | null>(null)
   const name = listed.name
 
   useEffect(() => {
@@ -121,6 +124,32 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
     )
     setPollEpoch((n) => n + 1)
   }, [name, listed])
+
+  // The end of a reassembly. A success always shows: its card is gone. A failure shows in
+  // the form while that card is there; it may also have left the pool unmounted ("changed",
+  // helper.failed), so the pool is read again, and only if the card is gone does the row
+  // keep the failure. Decided once, right after the attempt: never a late, stale notice.
+  const reassembled = useCallback(
+    (result: ReassembleOutcome) => {
+      if (result.ok) {
+        setOutcome(result)
+        return
+      }
+      void getPool(name).then(
+        (fresh) => {
+          setLive({ from: listed, pool: fresh })
+          if (repairKind(fresh.status, memberViews(fresh, disks)) !== 'reassemble') setOutcome(result)
+        },
+        () => undefined,
+      )
+      setPollEpoch((n) => n + 1)
+    },
+    [name, listed, disks],
+  )
+  // A pool that goes down again makes an earlier "reassembled" untrue.
+  useEffect(() => {
+    if (outcome?.ok && outOfService) setOutcome(null)
+  }, [outcome, outOfService])
 
   // Observed progress, for an honest "time left" (reset when the work changes or goes back).
   const samples = useRef<{ kind: string; list: ProgressSample[] }>({ kind: '', list: [] })
@@ -174,16 +203,19 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
       </div>
 
       <div className="flex min-w-0 flex-col gap-10 lg:col-span-8">
+        {outcome && <ReassembleNotice outcome={outcome} members={members} onClose={() => setOutcome(null)} />}
         <PoolRepair
           pool={pool}
           kind={kind}
           members={members}
           secondsLeft={secondsLeft}
+          known={Boolean(disks)}
           onPool={(fresh) => {
             setLive({ from: listed, pool: fresh })
             onChanged?.()
           }}
           onRefresh={refresh}
+          onOutcome={reassembled}
         />
         {capacity ? (
           <CapacityBlock name={pool.name} {...capacity} />
@@ -279,10 +311,72 @@ function CapacityBlock({ name, total, used, free, ratio }: { name: string; total
   )
 }
 
+// What the last reassembly did. Its card is gone by then (the array is no longer broken, or
+// the pool is now unmounted): this notice stays until closed, takes the focus, and is read out.
+function ReassembleNotice({
+  outcome,
+  members,
+  onClose,
+}: {
+  outcome: ReassembleOutcome
+  members: MemberView[]
+  onClose: () => void
+}) {
+  const { t } = useTranslation()
+  const errorMessage = useErrorMessage()
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    ref.current?.focus()
+  }, [outcome])
+  const close = (
+    <Button variant="ghost" size="sm" className="-ml-3" onClick={onClose}>
+      {t('common.close')}
+    </Button>
+  )
+
+  if (!outcome.ok) {
+    return (
+      <div ref={ref} tabIndex={-1} className="flex flex-col gap-4">
+        {/* Not an alert: the focus already brings the reader here, an alert would say it twice. */}
+        <Notice status="crit" title={t('repair.reassemble.failedTitle')} actions={close}>
+          <span className="text-foreground">{errorMessage(outcome.error)}</span>
+        </Notice>
+        <StoppedServices error={outcome.error} />
+      </div>
+    )
+  }
+
+  const { reAdded, leftOut } = outcome.result
+  // By disk when the disk list knows them, else as the server named them ("sdc1").
+  const left = membersOfPartitions(members, leftOut)
+  const leftNames = left.length === leftOut.length ? left.map((m) => memberLabel(m, t('common.unknown'))) : leftOut
+  return (
+    <div ref={ref} tabIndex={-1} className="flex flex-col gap-4">
+      {leftOut.length > 0 ? (
+        <Notice status="warn" title={t('repair.reassemble.leftOutTitle', { count: leftOut.length })} actions={close}>
+          <span className="flex flex-col gap-2">
+            <span className="font-semibold break-all text-foreground">{leftNames.join(', ')}</span>
+            <span>{t('repair.reassemble.leftOutBody')}</span>
+            {reAdded.length > 0 && <span>{t('repair.reassemble.reAdded', { count: reAdded.length })}</span>}
+          </span>
+        </Notice>
+      ) : (
+        <Notice status="ok" title={t('repair.reassemble.done')} actions={close}>
+          <span className="flex flex-col gap-2">
+            {reAdded.length > 0 && <span>{t('repair.reassemble.reAdded', { count: reAdded.length })}</span>}
+            <span>{t('repair.reassemble.doneBody')}</span>
+          </span>
+        </Notice>
+      )}
+    </div>
+  )
+}
+
 const MEMBER_STATUS: Record<MemberState, HealthStatus> = {
   ok: 'ok',
   present: 'info',
   missing: 'crit',
+  outside: 'warn',
   failing: 'crit',
   rebuilding: 'info',
 }

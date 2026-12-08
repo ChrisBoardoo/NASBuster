@@ -245,8 +245,7 @@ func (o *Ops) diskLocate(ctx context.Context, a DiskSmartArgs) (map[string]int, 
 			return nil, errorf(CodeDiskProtected, "disk %s cannot be located", a.ID)
 		}
 		unit := apps.JobUnit(apps.LocateJob)
-		o.try(ctx, "systemctl", "stop", unit) // a new request moves the blinking
-		o.try(ctx, "systemctl", "reset-failed", unit)
+		o.forgetUnit(ctx, unit) // a new request moves the blinking
 		args := []string{"--unit=" + strings.TrimSuffix(unit, ".service"), "--no-block", "--expand-environment=no",
 			"--description=locate " + a.ID, "-p", "Type=oneshot", "-p", "RemainAfterExit=yes", "-p", "SuccessExitStatus=124",
 			"/usr/bin/timeout", strconv.Itoa(locateSeconds), "/usr/bin/dd", "if=" + devPath(d), "of=/dev/null", "bs=1M", "iflag=direct", "status=none"}

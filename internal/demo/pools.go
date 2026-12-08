@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,12 +43,23 @@ type simArray struct {
 	out      map[string]bool // came back after udev removed it: outside until --re-add (ADR-0030)
 	stopped  bool            // mdadm --stop by kernel name, until --assemble (ADR-0032)
 	repair   time.Time       // parity repair start (zero: none)
-	// syncMin is md/sync_min: where a repair stopped halfway (a member that
-	// dropped), "0" once one completes. A new array (assembled) starts at "0".
-	syncMin string
+	// repairFrom is md/sync_min when that repair started: it only covers the
+	// array from there on.
+	repairFrom int64
+	// syncMin is md/sync_min, in sectors: the last checkpoint of a check or a
+	// repair that stopped before its end, 0 once one completes and on an array
+	// just assembled. syncMax is md/sync_max, 0 for "max".
+	syncMin, syncMax int64
+	// unchecked: assembled by force, the parity may not match the data. Only
+	// a repair that started at sector 0 and reached its end clears it: md
+	// itself forgets the window once a repair ends (ParityUnchecked).
+	unchecked bool
 }
 
 func (a *simArray) levelName() string { return fmt.Sprintf("raid%d", a.level) }
+
+// busy: md is rebuilding a member or repairing the parity.
+func (a *simArray) busy() bool { return a.recovery != nil || !a.repair.IsZero() }
 
 // arrayUUID is the demo's UUID for an array (mdadm --detail, --examine).
 func arrayUUID(md string) string {
@@ -64,14 +76,78 @@ func (p *poolSim) writeSysfs(path string, value []byte) error {
 		return fmt.Errorf("demo: cannot write %s", path)
 	}
 	for _, a := range p.arrays {
-		if a.kernel == kernel && !a.stopped {
-			if attr == "sync_min" {
-				a.syncMin = string(value)
-			}
+		if a.kernel != kernel || a.stopped {
+			continue
+		}
+		// As the kernel (tools/lab/probe-mdrepair.sh): the window cannot move
+		// while md works, sync_min takes sectors only, sync_max also "max".
+		if a.busy() {
+			return fmt.Errorf("write %s: device or resource busy", path)
+		}
+		v := strings.TrimSpace(string(value))
+		if attr == "sync_max" && v == "max" {
+			a.syncMax = 0
 			return nil
 		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("write %s: invalid argument", path)
+		}
+		if attr == "sync_min" {
+			a.syncMin = n
+		} else {
+			a.syncMax = n
+		}
+		return nil
 	}
-	return fmt.Errorf("demo: no array %s", kernel)
+	return fmt.Errorf("write %s: no such file or directory", path)
+}
+
+// arrayAt finds an array by the name it was given (/dev/md/cwnsb-x) or by its
+// kernel device (/dev/md127); md is its name.
+func (p *poolSim) arrayAt(dev string) (md string, a *simArray) {
+	if a, ok := p.arrays[dev]; ok {
+		return dev, a
+	}
+	for md, a := range p.arrays {
+		if "/dev/"+a.kernel == dev {
+			return md, a
+		}
+	}
+	return "", nil
+}
+
+// memberDisk maps the member mdadm is given (/dev/sdc1, or a by-id partition
+// path) to its disk kernel name, "" when there is no such partition.
+func (p *poolSim) memberDisk(part string) string {
+	if k := p.partDisk(part); k != "" {
+		return k
+	}
+	if k, ok := strings.CutPrefix(part, "/dev/"); ok && strings.HasSuffix(k, "1") {
+		k = strings.TrimSuffix(k, "1")
+		if _, partitioned := p.partitioned[k]; partitioned {
+			return k
+		}
+	}
+	return ""
+}
+
+// What mdadm 4.4 prints, word for word (tools/lab/probe-mdrepair.sh).
+
+func mdFail(code int, format string, args ...any) (sysexec.Result, error) {
+	return sysexec.Result{ExitCode: code, Stderr: []byte(fmt.Sprintf(format, args...))}, nil
+}
+
+// mdNoDevice: an array that does not run, by any name.
+func mdNoDevice(dev string) (sysexec.Result, error) {
+	return mdFail(1, "mdadm: error opening %s: No such file or directory\n", dev)
+}
+
+// mdActionBusy: the kernel refuses a sync action while another one runs (the
+// typo is mdadm's own).
+func mdActionBusy(dev, kernel, action string) (sysexec.Result, error) {
+	return mdFail(1, "mdadm: failed to write '%s' to '/sys/block/%s/md//sync_action' (Device or resource busy)\n"+
+		"mdadm: Count not set action for %s to %s: Device or resource busy\n", action, kernel, dev, action)
 }
 
 // active counts the members running in the array.
@@ -288,35 +364,65 @@ func (p *poolSim) mdadm(args []string) (sysexec.Result, error) {
 		}
 		return sysexec.Result{Stdout: []byte(fmt.Sprintf("ARRAY %s metadata=1.2 UUID=%s\n", md, arrayUUID(md)))}, nil
 	case "--stop":
-		if _, found := p.arrays[args[1]]; found { // destroy: by its name
-			delete(p.arrays, args[1])
-			p.sys.Files.Remove(args[1])
-			break
+		if len(args) != 2 {
+			return fail("mdadm --stop takes one array")
 		}
-		for md, a := range p.arrays { // reassemble: the broken array, by kernel name
-			if "/dev/"+a.kernel == args[1] {
-				a.stopped, a.repair, a.syncMin = true, time.Time{}, ""
-				p.sys.Files.Remove(md)
+		md, a := p.arrayAt(args[1])
+		if a == nil || a.stopped {
+			return mdNoDevice(args[1])
+		}
+		for _, pool := range p.pools {
+			if pool.md == md && pool.mounted {
+				return mdFail(1, "mdadm: Cannot get exclusive access to %s:Perhaps a running process, mounted filesystem or active volume group?\n", args[1])
 			}
 		}
+		if args[1] == md { // by its name: the pool is being destroyed, its members erased next
+			delete(p.arrays, md)
+			p.sys.Files.Remove(md)
+			break
+		}
+		// By its kernel name: stopped, to be assembled again from its members'
+		// superblocks. Nothing runs in a stopped array: a repair is lost (and
+		// its window with it), a rebuild waits for the next assembly.
+		a.stopped, a.repair, a.repairFrom, a.syncMin, a.syncMax = true, time.Time{}, 0, 0, 0
+		p.sys.Files.Remove(md)
 	case "--examine":
+		if len(args) != 2 {
+			return fail("mdadm --examine takes one device")
+		}
 		return p.examine(args[1])
 	case "--action=repair":
-		a, found := p.arrays[args[1]]
-		if !found || a.stopped {
-			return fail("no such array")
+		if len(args) != 2 {
+			return fail("mdadm --action takes one array")
 		}
-		a.repair = p.sys.Clock()
+		_, a := p.arrayAt(args[1])
+		switch {
+		case a == nil || a.stopped:
+			return mdNoDevice(args[1])
+		case a.busy():
+			return mdActionBusy(args[1], a.kernel, "repair")
+		case p.active(a) < a.expected:
+			// The kernel takes the request on a degraded array, and starts nothing.
+			return done, nil
+		}
+		// From md/sync_min, like the kernel: the helper sets the window first.
+		a.repair, a.repairFrom = p.sys.Clock(), a.syncMin
 	case "--manage":
-		a, found := p.arrays[args[1]]
-		if !found || len(args) != 4 {
-			return fail("no such array")
+		if len(args) != 4 {
+			return fail("mdadm --manage takes an array, an action and a device")
+		}
+		_, a := p.arrayAt(args[1])
+		if a == nil || a.stopped {
+			return mdNoDevice(args[1])
 		}
 		switch args[2] {
 		case "--re-add": // the bitmap catches up at once
-			k := strings.TrimSuffix(strings.TrimPrefix(args[3], "/dev/"), "1")
+			k := p.memberDisk(args[3])
+			if k == "" || p.unplugged[k] {
+				return mdFail(1, "mdadm: stat failed for %s: No such file or directory\n", args[3])
+			}
 			if !a.out[k] {
-				return fail("mdadm: --re-add for " + args[3] + " to " + args[1] + " is not possible")
+				return mdFail(1, "mdadm: --re-add for %s to %s is not possible\n", args[3], args[1])
 			}
 			delete(a.out, k)
 		case "--remove": // failed, detached, or a partition
@@ -328,44 +434,101 @@ func (p *poolSim) mdadm(args []string) (sysexec.Result, error) {
 				}
 			}
 			a.members = keep
-		case "--add":
-			k := p.partDisk(args[3])
-			if k == "" || a.recovery != nil {
-				return fail("cannot add " + args[3])
+		case "--add": // a full rebuild, from the other members
+			k := p.memberDisk(args[3])
+			switch {
+			case k == "" || p.unplugged[k]:
+				return mdFail(1, "mdadm: stat failed for %s: No such file or directory\n", args[3])
+			case contains(a.members, k) && !a.out[k]:
+				return mdFail(1, "mdadm: Cannot open %s: Device or resource busy\n", args[3])
+			case a.recovery != nil:
+				// md would keep it as a spare; the demo has none.
+				return fail("cannot add " + args[3] + ": a member is already rebuilding")
 			}
 			a.recovery = &simRecovery{disk: k, started: p.sys.Clock()}
+		default:
+			return fail("unsupported mdadm --manage " + args[2])
 		}
 	case "--assemble":
 		if len(args) < 4 || args[1] != "--force" {
 			return done, nil // demo arrays never stop on their own
 		}
 		md, uuid := "", ""
+		var parts []string
 		for _, arg := range args[2:] {
 			if v, ok := strings.CutPrefix(arg, "--uuid="); ok {
 				uuid = v
 			} else if strings.HasPrefix(arg, "/dev/md/") && md == "" {
 				md = arg
+			} else if strings.HasPrefix(arg, "/dev/") {
+				parts = append(parts, arg)
 			}
 		}
 		a, found := p.arrays[md]
 		if !found {
 			return fail("no such array")
 		}
-		if uuid != "" && uuid != arrayUUID(md) {
-			return fail("mdadm: no devices found for " + md)
+		// mdadm looks at each partition it is given, in order.
+		var msg strings.Builder
+		given := map[string]bool{}
+		for _, part := range parts {
+			k := p.memberDisk(part)
+			switch {
+			case k == "" || p.unplugged[k] || !contains(a.members, k):
+				// Not captured on a real mdadm: the helper only passes members
+				// it has just read the superblock of.
+				return fail(part + " is not a member of " + md)
+			case uuid != "" && uuid != arrayUUID(md):
+				fmt.Fprintf(&msg, "mdadm: %s has wrong uuid.\n", part)
+			case !a.stopped:
+				fmt.Fprintf(&msg, "mdadm: %s is busy - skipping\n", part)
+			default:
+				given[k] = true
+			}
+		}
+		need := a.expected - storage.MDTolerance(a.levelName(), a.expected)
+		switch {
+		case len(given) == 0:
+			return mdFail(2, "%s", msg.String())
+		case len(given) < need:
+			// With --force too, and nothing is left running.
+			plural := "s"
+			if len(given) == 1 {
+				plural = ""
+			}
+			return mdFail(1, "%smdadm: %s assembled from %d drive%s - not enough to start the array.\n", msg.String(), md, len(given), plural)
+		}
+		// A member it was not given stays outside; one that was rebuilding
+		// goes on rebuilding, and is not in sync meanwhile.
+		rebuilding := ""
+		if a.recovery != nil {
+			if given[a.recovery.disk] {
+				rebuilding = a.recovery.disk
+				a.recovery.started = p.sys.Clock()
+			} else {
+				a.recovery = nil
+			}
+		}
+		if a.out == nil {
+			a.out = map[string]bool{}
+		}
+		for _, k := range a.members {
+			if !given[k] && !p.unplugged[k] {
+				a.out[k] = true
+			}
 		}
 		// mdadm forces only what the array needs to start (seen in the lab):
 		// the other members stay out until --re-add.
-		need := a.expected - storage.MDTolerance(a.levelName(), a.expected)
 		for _, k := range a.members {
 			if p.active(a) >= need {
 				break
 			}
-			if a.out[k] && !p.unplugged[k] {
+			if a.out[k] && given[k] && k != rebuilding {
 				delete(a.out, k)
 			}
 		}
-		a.stopped, a.syncMin = false, ""
+		// Forced: the parity may not match what was being written at the cut.
+		a.stopped, a.syncMin, a.syncMax, a.unchecked = false, 0, 0, true
 		p.sys.Files.WriteFile(md, nil, 0)
 	}
 	return done, nil
@@ -712,11 +875,12 @@ func (p *poolSim) addFiles(file func(name, content string), link func(name, targ
 			action = "repair\n"
 		}
 		file("sys/block/"+a.kernel+"/md/sync_action", action)
-		syncMin := a.syncMin
-		if syncMin == "" {
-			syncMin = "0"
+		file("sys/block/"+a.kernel+"/md/sync_min", strconv.FormatInt(a.syncMin, 10)+"\n")
+		syncMax := "max"
+		if a.syncMax != 0 {
+			syncMax = strconv.FormatInt(a.syncMax, 10)
 		}
-		file("sys/block/"+a.kernel+"/md/sync_min", syncMin+"\n")
+		file("sys/block/"+a.kernel+"/md/sync_max", syncMax+"\n")
 		mdstat.WriteString("      bitmap: 0/30 pages [0KB], 65536KB chunk\n\n")
 	}
 	mdstat.WriteString("unused devices: <none>\n")

@@ -28,6 +28,10 @@ const (
 	StateKey      = "scheduler"
 )
 
+// AuditKeep is how long the audit log is kept (ADR-0034): it names accounts and
+// IP addresses. The configuration backups hold a copy for 7 more days at most.
+const AuditKeep = 90 * 24 * time.Hour
+
 // Protection is the user-facing policy (API: /protection).
 type Protection struct {
 	Snapshots SnapshotSettings `json:"snapshots"`
@@ -66,6 +70,7 @@ type State struct {
 	Smart           map[string]SmartRecord `json:"smart"` // disk id -> last reads
 	LastBackup      int64                  `json:"lastBackup"`
 	LastRecycle     int64                  `json:"lastRecycle"`
+	LastAuditPurge  int64                  `json:"lastAuditPurge"`
 	LastInitramfs   int64                  `json:"lastInitramfs"`
 	InitramfsPools  string                 `json:"initramfsPools"` // pool names at the last check
 	InitramfsWatch  bool                   `json:"initramfsWatch"` // a rebuild was under way: check every minute
@@ -148,6 +153,7 @@ type Report struct {
 	Restores       int // redundancy restores started
 	Repairs        int // parity repairs started (ADR-0032)
 	Backups        int // configuration backups made
+	AuditPurged    int // audit entries deleted for their age
 	Errors         []string
 }
 
@@ -234,6 +240,21 @@ func (s *Scheduler) Tick(ctx context.Context) Report {
 					r.Errors = append(r.Errors, p.Name+": app trash: "+err.Error())
 				}
 			}
+		}
+	}
+
+	// Audit log: once a day, forget what is older than 90 days (ADR-0034).
+	// Never on a clock that network time has not set: a Pi has no battery,
+	// and a clock that starts in the future would delete recent entries for
+	// good. A last purge dated in the future (such a clock, since corrected)
+	// does not hold the next one back.
+	if since := now.Sub(time.Unix(state.LastAuditPurge, 0)); (since >= 24*time.Hour || since < 0) && s.clockTrusted() {
+		state.LastAuditPurge = now.Unix() // also on failure: retried tomorrow, not every minute
+		if n, err := s.Store.PruneAudit(ctx, now.Add(-AuditKeep).Unix()); err != nil {
+			r.Errors = append(r.Errors, "audit purge: "+err.Error())
+		} else if n > 0 {
+			r.AuditPurged = int(n)
+			s.audit(ctx, "audit.purge", "", "ok", fmt.Sprintf("%d entries older than %d days", n, int(AuditKeep.Hours()/24)))
 		}
 	}
 
@@ -325,6 +346,17 @@ func (s *Scheduler) snapshots(ctx context.Context, policy snapshots.Policy, r *R
 		}
 	}
 	return len(shares)
+}
+
+// clockTrusted is false while the system clock is not known to follow network
+// time: nothing may be deleted for its age then. Without a clock source (the
+// tests), the clock is taken as right, as the event journal does.
+func (s *Scheduler) clockTrusted() bool {
+	if s.Prober == nil || s.Prober.ClockSynced == nil {
+		return true
+	}
+	synced, known := s.Prober.ClockSynced()
+	return known && synced
 }
 
 func (s *Scheduler) audit(ctx context.Context, action, target, res, detail string) {

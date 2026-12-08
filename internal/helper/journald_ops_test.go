@@ -67,6 +67,47 @@ func TestJournalPersistOnAndOff(t *testing.T) {
 	}
 }
 
+// An installation of 0.1.0 has the drop-in without the age limit: it is still
+// NasBuster's file, and gets the 90 days at the next start (ADR-0034).
+func TestJournalPersistBringsAnEarlierDropInUpToDate(t *testing.T) {
+	files := NewMemFiles()
+	files.WriteFile(journaldConf, []byte(debianJournaldConf), 0o644)
+	files.WriteFile(JournaldDropIn, []byte(journaldDropInEarlier[0]), 0o644)
+	o, run := newJournaldOps(files)
+	ctx := context.Background()
+
+	// Reading the state changes nothing.
+	if res, _ := o.journalPersist(ctx, JournalPersistArgs{Status: true}); !res.Persistent || res.Changed || len(run.Calls()) != 0 {
+		t.Fatalf("status = %+v %q", res, cmds(run))
+	}
+	if b, _ := files.ReadFile(JournaldDropIn); string(b) != journaldDropInEarlier[0] {
+		t.Fatalf("a status call rewrote the drop-in: %q", b)
+	}
+
+	res, err := o.journalPersist(ctx, JournalPersistArgs{Enabled: true})
+	if err != nil || !res.Persistent || !res.Changed {
+		t.Fatalf("start of the daemon = %+v %v", res, err)
+	}
+	b, _ := files.ReadFile(JournaldDropIn)
+	if string(b) != journaldDropInContent || !strings.Contains(string(b), "\nSystemMaxUse=64M\nMaxRetentionSec=90day\n") {
+		t.Fatalf("drop-in = %q", b)
+	}
+	if got := cmds(run); !slices.Contains(got, "systemctl restart systemd-journald.service") {
+		t.Fatalf("journald was not restarted: %q", got)
+	}
+	// Once up to date: nothing more.
+	o, run = newJournaldOps(files)
+	if res, _ := o.journalPersist(ctx, JournalPersistArgs{Enabled: true}); res.Changed || len(run.Calls()) != 0 {
+		t.Fatalf("again = %+v %q", res, cmds(run))
+	}
+
+	// Turned off: an earlier drop-in is removed like the current one.
+	files.WriteFile(JournaldDropIn, []byte(journaldDropInEarlier[0]), 0o644)
+	if res, err := o.journalPersist(ctx, JournalPersistArgs{Enabled: false}); err != nil || res.Persistent || !res.Changed || files.Exists(JournaldDropIn) {
+		t.Fatalf("off = %+v %v", res, err)
+	}
+}
+
 // The administrator set Storage= in a file of their own: NasBuster leaves it
 // alone, and withdraws its drop-in, which would override theirs.
 func TestJournalPersistLeavesTheAdminsSetting(t *testing.T) {

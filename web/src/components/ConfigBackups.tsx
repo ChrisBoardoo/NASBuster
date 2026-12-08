@@ -204,6 +204,7 @@ function RestorePanel({
           <li>{t('backup.sessionsEnd')}</li>
           {group.admin && <li>{t('backup.adminIs', { name: group.admin })}</li>}
           <li className="font-semibold text-foreground">{t('backup.oldPassword')}</li>
+          <li>{t('backup.accountsGone')}</li>
           <li>{t('backup.restarts')}</li>
         </ul>
       </Notice>

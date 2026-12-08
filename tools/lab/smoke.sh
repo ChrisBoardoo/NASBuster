@@ -293,6 +293,9 @@ out=$(req GET /system/info)
 req GET /bootstrap >/dev/null
 expect "login again" "$(req POST /auth/login "{\"username\":\"$LAB_USER\",\"password\":\"$LAB_PASSWORD\"}")" 200 '"username":"admin"'
 expect "restored configuration in use" "$(req GET /users)" 200 "\"name\":\"$alice\""
+# The newest entry of the event journal is the restore itself (P7), not an
+# abrupt stop made up from the boot state the backup carried.
+expect "restore noted in the event journal" "$(req GET '/journal?limit=1')" 200 '"code":"system.config_restored"'
 
 echo "== Lifecycle (delete a share and its data, destroy pools)"
 expect "pool with a share cannot be destroyed" "$(req DELETE "/storage/pools/$pool" "{\"confirm\":\"$pool\"}")" 409 'storage.pool_has_shares'

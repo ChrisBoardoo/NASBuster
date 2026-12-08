@@ -547,10 +547,11 @@ func (x *poolBuild) restoreForeignLines() {
 	}
 }
 
-// try runs a rollback command and only logs failures.
+// try runs a command whose failure must not stop the operation (a rollback
+// step, a cleanup) and only logs it.
 func (o *Ops) try(ctx context.Context, name string, args ...string) {
 	if err := o.check(ctx, name, args...); err != nil {
-		o.logger().Warn("rollback step failed", "cmd", name, "args", args, "err", err.Message)
+		o.logger().Warn("best-effort step failed", "cmd", name, "args", args, "err", err.Message)
 	}
 }
 

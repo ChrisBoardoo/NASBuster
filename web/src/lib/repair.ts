@@ -4,7 +4,11 @@
 import type { Disk, MdStatus, Pool, PoolDevice, PoolStatus } from '../api/types'
 import { diskTitle } from './disks'
 
-export type MemberState = 'ok' | 'present' | 'missing' | 'failing' | 'rebuilding'
+/**
+ * `missing`: not connected. `outside`: connected, but the running pool does not use it (a disk
+ * that came back, or one a reassembly left out): plugged in is not the same as back in.
+ */
+export type MemberState = 'ok' | 'present' | 'missing' | 'outside' | 'failing' | 'rebuilding'
 
 export interface MemberView {
   /** Stable by-id id from `pool.members`. */
@@ -69,8 +73,8 @@ export function memberViews(pool: Pool, disks: readonly Disk[] | undefined): Mem
       const partitions = status.md.members.filter((name) => partitionOf(`/dev/${name}`, disk.devPath))
       const faulty = (status.md.faulty ?? []).some((name) => partitionOf(`/dev/${name}`, disk.devPath))
       // A broken array (ADR-0032) does not take back a disk that returns: it is connected,
-      // waiting for the reassembly, not missing.
-      const outside: MemberState = status.reassemble ? 'present' : 'missing'
+      // waiting for the reassembly. In a running array, it is connected but outside.
+      const outside: MemberState = status.reassemble ? 'present' : 'outside'
       const state: MemberState = faulty
         ? 'failing'
         : rebuilding && id === newDisk
@@ -84,7 +88,8 @@ export function memberViews(pool: Pool, disks: readonly Disk[] | undefined): Mem
     const device = status.devices.find((d) => !d.missing && partitionOf(d.path, disk.devPath)) ?? null
     if (!device) {
       // Present but not (yet) part of the file system: the target of a running replace.
-      const state: MemberState = rebuilding ? 'rebuilding' : (status.missingDevices ?? 0) > 0 ? 'missing' : 'present'
+      // Or a disk that came back while the pool ran without it (ADR-0027): connected, unused.
+      const state: MemberState = rebuilding ? 'rebuilding' : (status.missingDevices ?? 0) > 0 ? 'outside' : 'present'
       return { id, disk, state, errors: 0, sizeBytes: null }
     }
     const errors = totalErrors(device)
@@ -96,6 +101,11 @@ export function memberViews(pool: Pool, disks: readonly Disk[] | undefined): Mem
       sizeBytes: device.sizeBytes && device.sizeBytes > 0 ? device.sizeBytes : null,
     }
   })
+}
+
+/** The members whose partition is one of these kernel names ("sdc1"), as a reassembly reports them. */
+export function membersOfPartitions(members: readonly MemberView[], partitions: readonly string[]): MemberView[] {
+  return members.filter((m) => m.disk !== null && partitions.some((name) => partitionOf(`/dev/${name}`, m.disk!.devPath)))
 }
 
 /** Size a replacement must reach: the old member's partition, when the pool reports it. */
@@ -155,6 +165,9 @@ export function repairKind(status: PoolStatus | null | undefined, members: reado
   // (`reassemble` null): the helper refuses "take back" and "replace" on it.
   const down = Boolean(status.reassemble?.reason) || (status.md !== null && mdDown(status.md))
   if (!status.mounted) {
+    // Two disks claim one place, or a disk is not from this array: never started by force,
+    // not even degraded (ADR-0032). Unplugging the intruder brings the other offers back.
+    if (status.reassemble?.reason === 'roles') return 'outOfService'
     if (status.canMountDegraded) return 'mountDegraded'
     return down ? 'outOfService' : null
   }
@@ -164,7 +177,9 @@ export function repairKind(status: PoolStatus | null | undefined, members: reado
   // The disk is back: taking it back beats replacing it (ADR-0027).
   if (status.canResume) return 'resume'
   const broken =
-    (status.missingDevices ?? 0) > 0 || (status.md?.faulty?.length ?? 0) > 0 || members.some((m) => m.state === 'missing')
+    (status.missingDevices ?? 0) > 0 ||
+    (status.md?.faulty?.length ?? 0) > 0 ||
+    members.some((m) => m.state === 'missing' || m.state === 'outside')
   if (broken) return 'replace'
   if (status.mixedProfiles) return 'restore'
   if (status.health === 'errors') return 'errors'
