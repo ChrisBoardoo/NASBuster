@@ -441,6 +441,8 @@ export interface PoolStatus {
   missingDevices?: number
   /** Unmounted BECAUSE a disk is missing: offer "Mount in degraded mode". */
   canMountDegraded?: boolean
+  /** Parity: Debian runs the array degraded in a moment (mdadm-last-resort), nothing to click. */
+  startingDegraded?: boolean
   /** Mounted with -o degraded (until the next normal mount). */
   mountedDegraded?: boolean
   /** Chunks left without redundancy (written while degraded). */
@@ -738,7 +740,10 @@ export interface RestoreStarted {
   metadata: string
 }
 
-export type DemoFaultKind = 'unplug' | 'replug' | 'errors' | 'foreign' | 'usbkey'
+export type DemoFaultKind = 'unplug' | 'unplugoff' | 'replug' | 'errors' | 'foreign' | 'usbkey' | 'slowdocker' | 'faildocker' | 'stopdocker'
+
+/** Demo only, no disk named: a version is published, an installation was cut, the next search fails. */
+export type UpdateFaultKind = 'newupdate' | 'cutupdate' | 'failcheck' | 'lockupdate' | 'removeupdate'
 
 export interface PoolDestroyResult {
   /** The empty pool was dismantled and its disks erased (they are `available` again). */
@@ -758,6 +763,61 @@ export interface Job {
   exitStatus: number
   /** The end of its log. */
   log: string[]
+}
+
+// ---- Updates from the interface (ADR-0041) --------------------------------------
+
+/** nasbuster: the package alone; system: every package apt can upgrade without a removal; configure: finish a cut installation. */
+export type UpdateAction = 'nasbuster' | 'system' | 'configure'
+
+export interface UpdateChange {
+  name: string
+  /** '' for a package that is not installed yet. */
+  from: string
+  to: string
+  /** apt's own words: "Raspberry Pi Foundation:stable". */
+  origin: string
+}
+
+/** GET /system/update: what the daemon knows of apt, read from its own state. */
+export interface UpdateView {
+  /** NasBuster's package version; '' when apt does not know the package. */
+  installed: string
+  candidate: string
+  available: boolean
+  notes: { state: '' | 'fetching' | 'done' | 'failed' | (string & {}); text: string }
+  /** What "update the system" would install (NasBuster too when a newer one exists). */
+  changes: UpdateChange[]
+  /** Upgradable only by removing a package: never from here. */
+  keptBack: string[]
+  /** The packages that removal would take. */
+  blocking: string[]
+  /** An installation was cut: "configure" finishes it. */
+  interrupted: boolean
+  /** Another package tool holds dpkg's lock. */
+  busy: boolean
+  reboot: { advised: boolean; running: string; newest: string }
+  readAt: number
+  readError: string
+  checking: boolean
+  /** The last search that worked (0: never). */
+  checkedAt: number
+  /** '', signature, unreachable, other. */
+  checkError: string
+  checkLog: string[]
+  pending: { action: string; from: string; actor: string; at: number } | null
+  last: { action: string; from: string; to: string; ok: boolean; failure: string; at: number } | null
+  /** The update's unit: apt's output while it runs, and after it ended. */
+  job: Job
+}
+
+/** What systemd says of Docker once its start was asked for (POST /apps/engine/start). */
+export interface EngineStart {
+  active: boolean
+  /** `activating`: still starting, systemd goes on with it. A Docker that did not start is an error (502). */
+  state: string
+  /** The pool of Docker's data, read mounted before the start. */
+  pool: string
 }
 
 export interface EngineStatus {

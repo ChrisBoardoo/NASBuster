@@ -70,6 +70,13 @@ contents:
   # The logo embedded in the UI has its own license (not AGPL).
   - src: ./logo/LICENSE.txt
     dst: /usr/share/doc/nasbuster/LOGO-LICENSE
+  # Release notes, newest first: the interface reads them from the package apt
+  # would install, before the update (ADR-0041). Written from CHANGELOG.md by
+  # `go test ./internal/policy/ -run TestNewsFollowsTheChangelog -update-news`.
+  - src: ./packaging/NEWS
+    dst: /usr/share/doc/nasbuster/NEWS
+    file_info:
+      mode: 0644
   # Public key of the APT repository (ADR-0023): installed by the package so that
   # a renewed or replaced signing subkey reaches every NAS with a normal update.
   - src: ./packaging/apt/nasbuster-archive-keyring.asc

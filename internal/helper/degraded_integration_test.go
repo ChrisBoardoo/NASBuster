@@ -108,6 +108,7 @@ func TestLabParityReassembleAfterHubCut(t *testing.T) {
 	data := randomFile(t, filepath.Join(res.MountPoint, "data.bin"), 24<<20)
 	l.cmd("sync")
 	file := filepath.Join(res.MountPoint, "data.bin")
+	dep := l.dependentService(name, res.MountPoint) // as Docker with its data on the pool
 	cut := func() {
 		for _, i := range []int{1, 2} {
 			l.cmd("mdadm", "-If", strings.TrimPrefix(l.loops[i], "/dev/")+"p1") // what udev runs when the hub drops
@@ -141,6 +142,9 @@ func TestLabParityReassembleAfterHubCut(t *testing.T) {
 	if err != nil || !out.Mounted || len(out.Members) != 3 {
 		t.Fatalf("hot reassemble = %+v %v", out, err)
 	}
+	if !l.active(dep) {
+		t.Fatal("hot: the service that ran on the pool was not started again")
+	}
 	repair("hot")
 	dropCaches(t)
 	sameContent(t, file, data)
@@ -157,9 +161,17 @@ func TestLabParityReassembleAfterHubCut(t *testing.T) {
 	if st.Mounted || !st.CanReassemble || st.CanMountDegraded || st.Reassemble.EventsGap == 0 {
 		t.Fatalf("after a reboot = %+v r=%+v", st, st.Reassemble)
 	}
+	// Stopping the mount stopped the service that requires it, as a boot
+	// without the pool leaves it: nothing runs for the reassembly to remember.
+	if l.active(dep) {
+		t.Fatal("the service still runs without its pool")
+	}
 	out, err = l.ops.poolReassemble(ctx, PoolReassembleArgs{Name: name, Confirm: name})
 	if err != nil || !out.Mounted || len(out.Members) != 3 {
 		t.Fatalf("reassemble after a reboot = %+v %v", out, err)
+	}
+	if !l.active(dep) {
+		t.Fatal("after a reboot: the enabled service that requires the pool was not started with it")
 	}
 	repair("after a reboot")
 	dropCaches(t)
@@ -247,6 +259,8 @@ func TestLabMirrorMissingDiskReplace(t *testing.T) {
 
 	// Boot without disk 1: the normal mount fails, the pool says why.
 	unit := storage.MountUnitName(name)
+	dep := l.dependentService(name, mnt) // as Docker with its data on the pool
+	broken := l.brokenService(name, mnt) // and one that will not start
 	l.cmd("systemctl", "stop", unit)
 	l.unplug(1)
 	l.cmd("btrfs", "device", "scan", "--forget")
@@ -262,8 +276,25 @@ func TestLabMirrorMissingDiskReplace(t *testing.T) {
 	if _, err := l.ops.poolMountDegraded(ctx, PoolConfirmArgs{Name: name, Confirm: "nope"}); errCode(err) != CodeConfirm {
 		t.Fatalf("unconfirmed degraded mount: %v", err)
 	}
-	if _, err := l.ops.poolMountDegraded(ctx, PoolConfirmArgs{Name: name, Confirm: name}); err != nil {
-		t.Fatalf("mount degraded: %v", err)
+	if l.active(dep) {
+		t.Fatal("the service still runs without its pool")
+	}
+	mounted, err := l.ops.poolMountDegraded(ctx, PoolConfirmArgs{Name: name, Confirm: name})
+	if err != nil || !mounted.Mounted {
+		t.Fatalf("mount degraded: %+v %v", mounted, err)
+	}
+	// Mounted by hand, with "degraded": systemd saw it, and the enabled
+	// service that requires the pool was started with it, as at a boot.
+	if !l.active(unit) || !l.active(dep) {
+		t.Fatalf("after the degraded mount: mount unit active %v, service active %v", l.active(unit), l.active(dep))
+	}
+	// The one whose start job fails does not undo the mount: the answer names
+	// it, and only it (R11).
+	if !slices.Equal(mounted.Stopped, []string{broken}) || l.active(broken) {
+		t.Fatalf("stopped = %v, want [%s]", mounted.Stopped, broken)
+	}
+	if r, _ := l.run.Run(ctx, "findmnt", "-rn", "-o", "TARGET", "--mountpoint", mnt); strings.Count(string(r.Stdout), mnt) != 1 {
+		t.Fatalf("the pool is mounted more than once:\n%s", r.Stdout)
 	}
 	st = l.status(name)
 	missing := 0
@@ -420,6 +451,7 @@ func TestLabParityMissingAtBoot(t *testing.T) {
 	data := randomFile(t, filepath.Join(res.MountPoint, "data.bin"), 8<<20)
 	l.cmd("sync")
 	l.waitStatus(name, "initial resync", func(s storage.PoolStatus) bool { return s.MD != nil && s.MD.Sync == nil })
+	dep := l.dependentService(name, res.MountPoint) // as Docker with its data on the pool
 
 	l.cmd("systemctl", "stop", storage.MountUnitName(name))
 	l.cmd("mdadm", "--stop", storage.MDDevice(name))
@@ -428,8 +460,14 @@ func TestLabParityMissingAtBoot(t *testing.T) {
 	if st.Mounted || !st.CanMountDegraded {
 		t.Fatalf("stopped array status = %+v", st)
 	}
+	if l.active(dep) {
+		t.Fatal("the service still runs without its pool")
+	}
 	if _, err := l.ops.poolMountDegraded(ctx, PoolConfirmArgs{Name: name, Confirm: name}); err != nil {
 		t.Fatalf("mount degraded: %v", err)
+	}
+	if !l.active(dep) {
+		t.Fatal("the enabled service that requires the pool was not started with it")
 	}
 	st = l.status(name)
 	if !st.Mounted || st.MD == nil || !st.MD.Degraded() || st.Health != storage.HealthDegraded {
@@ -545,4 +583,124 @@ func TestLabParityMemberTakenBack(t *testing.T) {
 	}
 	sameContent(t, filepath.Join(res.MountPoint, "before.bin"), before)
 	sameContent(t, filepath.Join(res.MountPoint, "during.bin"), during)
+}
+
+// dependentService installs an enabled, running service that requires the
+// pool's mount, as Docker does when its data is on the pool
+// (RequiresMountsFor): stopping the mount stops it.
+func (l *labPool) dependentService(pool, mnt string) string {
+	l.t.Helper()
+	ctx := context.Background()
+	unit := "cwnsb-lab-dep-" + pool + ".service"
+	p := filepath.Join("/etc/systemd/system", unit)
+	body := "[Unit]\nDescription=NasBuster lab: a service that needs pool " + pool + "\nRequiresMountsFor=" + mnt + "\n\n" +
+		"[Service]\nExecStart=/usr/bin/sleep infinity\n\n[Install]\nWantedBy=multi-user.target\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { // before the pool's own cleanup
+		l.run.Run(ctx, "systemctl", "disable", "--now", unit)
+		os.Remove(p)
+		l.run.Run(ctx, "systemctl", "daemon-reload")
+		l.run.Run(ctx, "systemctl", "reset-failed", unit)
+	})
+	l.cmd("systemctl", "daemon-reload")
+	l.cmd("systemctl", "enable", "--now", unit)
+	if !l.active(unit) {
+		l.t.Fatalf("%s did not start", unit)
+	}
+	return unit
+}
+
+// brokenService installs an enabled service that requires the pool's mount
+// and whose start job always fails: a Docker that does not come back.
+func (l *labPool) brokenService(pool, mnt string) string {
+	l.t.Helper()
+	ctx := context.Background()
+	unit := "cwnsb-lab-broken-" + pool + ".service"
+	p := filepath.Join("/etc/systemd/system", unit)
+	body := "[Unit]\nDescription=NasBuster lab: a service of pool " + pool + " that does not start\nRequiresMountsFor=" + mnt + "\n\n" +
+		"[Service]\nType=notify\nExecStart=/bin/false\n\n[Install]\nWantedBy=multi-user.target\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { // before the pool's own cleanup
+		l.run.Run(ctx, "systemctl", "disable", "--now", unit)
+		os.Remove(p)
+		l.run.Run(ctx, "systemctl", "daemon-reload")
+		l.run.Run(ctx, "systemctl", "reset-failed", unit)
+	})
+	l.cmd("systemctl", "daemon-reload")
+	l.cmd("systemctl", "enable", unit)
+	return unit
+}
+
+func (l *labPool) active(unit string) bool {
+	res, err := l.run.Run(context.Background(), "systemctl", "is-active", unit)
+	return err == nil && res.ExitCode == 0
+}
+
+// An old member, replaced, then plugged back: it still claims the place its
+// replacement now holds. With the array stopped (a boot), mdadm would choose
+// between them by itself. Neither a forced assembly nor a degraded mount
+// (ADR-0032): the pool comes back once the old disk is unplugged.
+func TestLabParityOldMemberPluggedBack(t *testing.T) {
+	ctx := context.Background()
+	l := newLabPool(t, 4)
+	name, res, err := l.create(storage.LayoutParity1, 0, 1, 2)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	file := filepath.Join(res.MountPoint, "data.bin")
+	data := randomFile(t, file, 8<<20)
+	l.cmd("sync")
+	l.waitStatus(name, "initial resync", func(s storage.PoolStatus) bool { return s.MD != nil && s.MD.Sync == nil })
+
+	old := strings.TrimPrefix(l.loops[1], "/dev/") + "p1"
+	l.cmd("mdadm", "--manage", storage.MDDevice(name), "--fail", "/dev/"+old)
+	if _, err := l.ops.poolReplace(ctx, PoolReplaceArgs{Name: name, Old: l.id(1), New: l.id(3), Confirm: name}); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	l.waitStatus(name, "md recovery", func(s storage.PoolStatus) bool { return s.MD != nil && s.MD.Sync == nil && !s.MD.Degraded() })
+	l.cmd("sync")
+
+	// "A boot": the array is not running, and the old member is plugged in.
+	l.cmd("systemctl", "stop", storage.MountUnitName(name))
+	l.cmd("mdadm", "--stop", storage.MDDevice(name))
+	l.run.Run(ctx, "udevadm", "settle")
+	st := l.status(name)
+	if st.Mounted || st.Reassemble == nil || st.Reassemble.Reason != storage.ReassembleRoles || len(st.Reassemble.Members) != 4 {
+		t.Fatalf("old member plugged back = %+v r=%+v", st, st.Reassemble)
+	}
+	if st.CanReassemble || st.CanMountDegraded {
+		t.Fatalf("offered with two disks on one place: reassemble %v, degraded mount %v", st.CanReassemble, st.CanMountDegraded)
+	}
+	if _, err := l.ops.poolMountDegraded(ctx, PoolConfirmArgs{Name: name, Confirm: name}); errCode(err) != CodeCannotReassemble || err.Params["reason"] != storage.ReassembleRoles {
+		t.Fatalf("degraded mount with two disks on one place: %v", err)
+	}
+	if _, err := l.ops.poolReassemble(ctx, PoolReassembleArgs{Name: name, Confirm: name}); errCode(err) != CodeCannotReassemble {
+		t.Fatalf("reassembly with two disks on one place: %v", err)
+	}
+	if k := l.ops.mdKernel(name); k != "" || l.status(name).Mounted {
+		t.Fatalf("a refusal started the array (%q)", k)
+	}
+
+	// The way out the page gives: unplug the disk that does not belong.
+	l.unplug(1)
+	st = l.status(name)
+	if st.Reassemble == nil || st.Reassemble.Reason != "" || len(st.Reassemble.Members) != 3 || !st.CanReassemble {
+		t.Fatalf("old member unplugged = %+v r=%+v", st, st.Reassemble)
+	}
+	out, err := l.ops.poolReassemble(ctx, PoolReassembleArgs{Name: name, Confirm: name})
+	if err != nil || !out.Mounted {
+		t.Fatalf("reassemble once the old member is gone = %+v %v", out, err)
+	}
+	st = l.waitStatus(name, "every member in sync", func(s storage.PoolStatus) bool {
+		return s.Mounted && s.MD != nil && s.MD.Sync == nil && !s.MD.Degraded()
+	})
+	if slices.Contains(st.MD.Members, old) {
+		t.Fatalf("the old member is in the array: %v", st.MD.Members)
+	}
+	dropCaches(t)
+	sameContent(t, file, data)
 }

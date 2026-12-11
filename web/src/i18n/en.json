@@ -764,7 +764,12 @@
       },
       "system": {
         "identity": "Changed hostname and time zone",
-        "certificate_renew": "Renewed the HTTPS certificate"
+        "certificate_renew": "Renewed the HTTPS certificate",
+        "update_check": "Searched for updates",
+        "update_start": "Started an update",
+        "update": "Update",
+        "update_available": "A new version of NasBuster is available",
+        "reboot": "Restarted the NAS"
       },
       "disk": {
         "smart": "Read SMART health",
@@ -855,6 +860,7 @@
     "detail": {
       "automatic": "automatic",
       "unplug": "unplugged",
+      "unplugoff": "unplugged while off",
       "replug": "plugged back",
       "errors": "write errors",
       "destroyed": "destroyed, disks erased",
@@ -953,7 +959,9 @@
       "switch": "\"Forgot password?\" on the sign-in screen",
       "on": "On: the Pi's own account (sudo group) can set a new admin password from the sign-in screen. You get a notification each time.",
       "off": "Off: only the command on the Pi itself can set a new admin password."
-    }
+    },
+    "updatesTitle": "Updates",
+    "updatesHint": "NasBuster searches for updates once a day and tells you when a new version is out. Nothing is installed without you."
   },
   "notFound": {
     "eyebrow": "404",
@@ -1031,7 +1039,8 @@
       "app_name": "Invalid app name: lowercase letters, digits and dashes, starting with a letter, 30 characters max.",
       "time_machine": "Invalid Time Machine size limit (a whole number of GiB, only with Time Machine on).",
       "tail": "Invalid number of log lines.",
-      "recycle": "The recycle bin keeps deleted files 1 to 365 days."
+      "recycle": "The recycle bin keeps deleted files 1 to 365 days.",
+      "action": "Unknown update action."
     },
     "helper": {
       "unavailable": "The system helper (nbhelper) isn't running, and this action needs it.",
@@ -1047,6 +1056,7 @@
       "pool_exists": "A pool with this name already exists. Choose another name.",
       "pool_not_found": "This pool doesn't exist anymore.",
       "pool_not_mounted": "The pool isn't mounted. Mount it first (in degraded mode if a disk is missing).",
+      "pool_starting": "The system is starting this pool without its missing disk, in a few seconds. Wait a moment: the page updates by itself.",
       "disk_not_available_found": "{{disk}} isn't blank: the last check before writing found {{found}} on it. Refresh the list and choose again.",
       "disk_residual": "{{disk}} looks blank, but {{found}} is still hidden on it: another tool removed only its partition table. NasBuster stopped before formatting, so nothing is lost by mistake.",
       "disk_too_small_required": "This disk is too small: it needs at least {{requiredBytes}}.",
@@ -1075,7 +1085,7 @@
       "cannot_reassemble_missing_disks": "Not every disk of this pool is back yet. Plug them all back, then try again.",
       "cannot_reassemble_roles": "The disks disagree on their places in the array (a foreign disk, or an old member?): NasBuster won't force it.",
       "cannot_reassemble_events_gap": "One disk is too far behind the others to be forced back safely: the pool needs a manual recovery.",
-      "cannot_reassemble_changed": "The disks moved while the pool was being reassembled (a disk plugged back in?). Nothing was forced: check that they are all plugged in, then try again."
+      "cannot_reassemble_changed": "The disks moved while NasBuster was working on this pool (a disk plugged back in?). Nothing was forced: check which disks are plugged in, then try again."
     },
     "internal": {
       "error": "The NAS hit an internal error. Details are in its service journal."
@@ -1100,6 +1110,11 @@
       "compose_invalid": "Docker Compose refused this file:",
       "engine_missing": "Docker isn't installed or isn't running.",
       "engine_installed": "Docker is already installed.",
+      "engine_start_failed": "Docker did not start. Try again in a moment; if it fails again, restart the NAS.",
+      "engine_start_failed_unknown": "NasBuster asked Docker to start, but the system did not say whether it did. Look at this page again in a moment before you try again.",
+      "engine_start_limit": "Docker was started too many times within a minute, and the system refuses another try for now. Nothing is broken: wait a minute, then try again.",
+      "engine_no_pool": "Docker was not set up by NasBuster: its data is not on a pool, so NasBuster does not start it.",
+      "engine_untied": "Docker is no longer tied to pool {{pool}}, which holds its data (its systemd setting was removed or changed). NasBuster does not start it: without that tie, Docker would not stop with the pool, and could write to the SD card.",
       "job_running": "A deployment or an installation is already running: wait until it ends.",
       "exists": "An app with this name already exists.",
       "not_found": "This app doesn't exist (anymore).",
@@ -1117,6 +1132,17 @@
     },
     "import": {
       "not_mounted": "The disk isn't open anymore: go back and open it again."
+    },
+    "system": {
+      "busy": "Something is under way that an update or a restart would cut. Try again once it has ended.",
+      "busy_jobs": "Another task is running: {{jobs}}. An update or a restart would cut it: try again once it has ended.",
+      "busy_pools": "An operation on pool {{pools}} is under way. An update or a restart would cut it: try again once it has ended.",
+      "busy_arrays": "A parity pool is rebuilding or being repaired ({{arrays}}). A restart would make it start over: wait until it has ended.",
+      "busy_dpkg": "Another package tool is at work (apt or dpkg). Try again once it is done.",
+      "busy_ops": "Under way: {{ops}}. An update or a restart would cut it: try again once it has ended.",
+      "updating": "An update is being installed. This can start once it has ended: Settings, Updates shows its progress.",
+      "update_interrupted": "An installation was interrupted: finish it first, with the button on this page.",
+      "update_nothing": "There is nothing to do: it is already up to date."
     }
   },
   "layouts": {
@@ -1578,6 +1604,13 @@
           "what": "Data got corrupted on its way between the disk and the Pi, then sent again: the disk itself is usually fine.",
           "todo": "Change the cable or the USB enclosure, or plug the disk into another port."
         }
+      },
+      "share": {
+        "withheld": {
+          "name": "Share not served",
+          "what": "Samba left a share out: its pool was not mounted, yet its folder existed (on the SD card), or another file system was mounted in the pool's place. Serving it would have shown that folder instead of your data.",
+          "todo": "Mount the pool again. The share comes back within 5 minutes, and the alert ends."
+        }
       }
     }
   },
@@ -1697,6 +1730,12 @@
           "title": "The SD card of the NAS is over {{threshold}} % full: {{free}} left.",
           "action": "Look for what grows on it (a log, a download in the wrong place). A full SD card can keep the NAS from starting."
         }
+      },
+      "share": {
+        "withheld": {
+          "title": "Share {{share}} is not served: pool {{pool}} is not mounted in its place.",
+          "action": "Mount the pool again (Storage page). Something sits where the pool should be: a folder written on the SD card while the pool was away, or another disk mounted there. Once the pool is mounted, the share comes back by itself within 5 minutes."
+        }
       }
     }
   },
@@ -1800,6 +1839,10 @@
       "failingCount_one": "Failing: {{formatted}} error",
       "failingCount_other": "Failing: {{formatted}} errors"
     },
+    "starting": {
+      "title": "A disk is missing: the system is starting the pool without it.",
+      "body": "About 30 seconds after boot, the system starts a parity pool that lacks one disk by itself. Nothing to click: this page updates once the pool is mounted. Your files are still there, but the pool has no margin left until the disk is back or replaced."
+    },
     "missing": {
       "title": "A disk is missing, so the pool didn't start.",
       "body": "That's on purpose, to protect your data: starting without it could let the two copies drift apart. Your files are still on the other disk.",
@@ -1811,7 +1854,7 @@
     },
     "degraded": {
       "title": "Mount in degraded mode",
-      "what": "The pool starts without the missing disk, so you can reach your files and replace the disk.",
+      "what": "The pool starts without the missing disk, so you can reach your files and replace the disk. What needs this pool starts with it: Docker and your apps, if their data is on it.",
       "onlyIf": "Only if you're sure this disk is gone",
       "risk": "Dead, lost, or its replacement is in your hand. If a USB disk comes and goes, mounting each side in degraded mode would leave two copies that disagree, and some changes would be lost.",
       "mount": "Mount in degraded mode",
@@ -1865,6 +1908,9 @@
       "now": "Take the disk back",
       "confirm": "Take it back now",
       "working": "Taking it back…",
+      "failedTitle": "The disk could not be taken back.",
+      "stoppedServices_one": "Stopped for the remount, and still stopped: {{services}}. It needs this pool and starts again with it. If Docker stays stopped once the pool is back, start it from Apps.",
+      "stoppedServices_other": "Stopped for the remount, and still stopped: {{services}}. They need this pool and start again with it. If Docker stays stopped once the pool is back, start it from Apps.",
       "bodyMd": "Until it's back in the array, the pool has no safety net. Taking it back copies only what changed while it was away (the array's bitmap): seconds, not hours. Nothing is unmounted, no connection is cut."
     },
     "resync": {
@@ -1899,8 +1945,14 @@
       "leftOutTitle_other": "The pool is reassembled, but {{count}} disks stayed outside.",
       "leftOutBody": "The pool runs without it, with no safety net. This page now says what to do: take it back, or replace it. Unplug nothing meanwhile.",
       "failedTitle": "The reassembly failed.",
-      "stoppedServices_one": "Stopped for the reassembly, and still stopped: {{services}}. It needs this pool: once the pool is back, restart the NAS to start it again.",
-      "stoppedServices_other": "Stopped for the reassembly, and still stopped: {{services}}. They need this pool: once the pool is back, restart the NAS to start them again."
+      "stoppedServices_one": "Stopped for the reassembly, and still stopped: {{services}}. It needs this pool and starts again with it. If Docker stays stopped once the pool is back, start it from Apps.",
+      "stoppedServices_other": "Stopped for the reassembly, and still stopped: {{services}}. They need this pool and start again with it. If Docker stays stopped once the pool is back, start it from Apps."
+    },
+    "services": {
+      "title_one": "The pool is back, but a service that needs it is not running.",
+      "title_other": "The pool is back, but {{count}} services that need it are not running.",
+      "body_one": "Your files can be reached. The service may only be slow to start: Apps shows Docker as soon as it runs. If Docker is still stopped in a few minutes, start it from Apps.",
+      "body_other": "Your files can be reached. These services may only be slow to start: Apps shows Docker as soon as it runs. If Docker is still stopped in a few minutes, start it from Apps."
     },
     "outOfService": {
       "missing_disks": {
@@ -2008,18 +2060,28 @@
     "title": "Demo only · Simulate a failure",
     "body": "Nothing real happens: these buttons play the events a real NAS would see, to try every repair screen.",
     "unplug": "Unplug",
+    "unplugoff": "Unplug while off",
     "replug": "Plug back",
     "errors": "Write errors",
     "unpluggedDisk": "Unplugged disk",
     "done": {
       "unplug": "Disk {{disk}} unplugged.",
+      "unplugoff": "Disk {{disk}} pulled out while the NAS was off, then started again. A parity pool waits about 30 seconds, then the system starts it without the disk.",
       "replug": "Disk {{disk}} plugged back.",
       "errors": "Write errors injected on {{disk}}.",
       "foreign": "Disk {{disk}} now belongs to an old pool “oldnas”. Two of them make it importable.",
-      "usbkey": "Disk {{disk}} is now an exFAT USB key “USB-KEY” with DCIM, Documents and Music."
+      "usbkey": "Disk {{disk}} is now an exFAT USB key “USB-KEY” with DCIM, Documents and Music.",
+      "slowdocker": "Docker’s next start will be slow: the repair that starts it will say it is not running yet.",
+      "faildocker": "Docker’s next start will fail.",
+      "stopdocker": "Docker is stopped, its pool still mounted: Apps offers to start it."
     },
     "foreign": "Make foreign",
-    "usbkey": "Make USB key"
+    "usbkey": "Make USB key",
+    "docker": "Docker",
+    "dockerHint": "Only matters once Docker is installed, with its data on a pool.",
+    "slowdocker": "Slow next start",
+    "faildocker": "Next start fails",
+    "stopdocker": "Stop Docker"
   },
   "apps": {
     "eyebrow": "Applications",
@@ -2077,12 +2139,20 @@
       "summaryNoPool": "Docker {{version}} · not configured by NasBuster",
       "downTitle": "Docker is installed but not running.",
       "downBody": "It keeps its data on {{pool}} and starts only once that pool is mounted. Check the pool in Storage.",
-      "downBodyNoPool": "Restart the NAS. If it stays stopped, check its pool in Storage."
+      "downBodyMounted": "It keeps its data on {{pool}}, and that pool is mounted: you can start it. After a pool repair, Docker does not always come back by itself.",
+      "start": "Start Docker",
+      "starting": "Starting…",
+      "started": "Docker is running.",
+      "stillStartingTitle": "Docker is still starting.",
+      "stillStartingBody": "It is bringing its containers back. This page shows it as soon as it runs.",
+      "downBodyNoPool": "Restart the NAS. If it stays stopped, check its pool in Storage.",
+      "downBodySetup": "It keeps its data on {{pool}} and starts only once that pool is mounted. You can go on: check the pool in Storage once setup is done."
     },
     "catalog": {
       "title": "Catalog",
       "intro": "Apps checked for NasBuster. Each one runs from a compose file you can read and edit later.",
       "needsDocker": "Install Docker first to run these apps.",
+      "dockerStopped": "Docker is stopped: these apps wait until it runs.",
       "webPage": "Web page on port {{port}} ({{scheme}})",
       "install": "Install…",
       "installed": "Installed"
@@ -2470,5 +2540,125 @@
     "blinking_one": "Blinking for {{count}} more second: look for the disk whose light is blinking.",
     "blinking_other": "Blinking for {{count}} more seconds: look for the disk whose light is blinking.",
     "protected": "This disk is protected (system disk, or lab mode): NasBuster doesn't touch it."
+  },
+  "updates": {
+    "installed": "Installed version",
+    "lastCheck": "Last search",
+    "never": "Never",
+    "check": "Search for updates",
+    "checking": "Searching…",
+    "upToDate": "NasBuster is up to date.",
+    "availableTitle": "NasBuster {{version}} is available",
+    "notesLabel": "What's new in NasBuster {{version}}",
+    "notesFetching": "Fetching the release notes…",
+    "notesFailed": "The release notes could not be fetched. The update itself is not affected.",
+    "notesEmpty": "This version comes without release notes.",
+    "install": "Update NasBuster",
+    "installConfirmBody": "NasBuster restarts during the update: this page goes away for about a minute, then comes back by itself. Shares and apps keep running.",
+    "confirm": "Update now",
+    "starting": "Starting…",
+    "systemTitle_one": "{{count}} system package to update",
+    "systemTitle_other": "{{count}} system packages to update",
+    "systemBody": "Packages of Debian and Raspberry Pi OS: security fixes, kernel. No package is ever removed from here.",
+    "systemWithNasBuster": "NasBuster {{version}} is installed with them.",
+    "systemShow": "Show the packages",
+    "systemNew": "new",
+    "systemInstall": "Update the system",
+    "systemConfirmBody": "The services that get updated restart: shares and apps may be cut for a few seconds. Don't unplug the NAS meanwhile.",
+    "keptTitle_one": "{{count}} package waits for a full upgrade",
+    "keptTitle_other": "{{count}} packages wait for a full upgrade",
+    "keptBody": "Updating {{packages}} would remove {{blocking}}. NasBuster never removes a package: over SSH, run sudo apt full-upgrade and read what it offers before you accept.",
+    "keptBodyUnknown": "apt keeps back {{packages}}. Over SSH, sudo apt full-upgrade tells why; read what it offers before you accept.",
+    "interruptedTitle": "An installation was interrupted",
+    "interruptedBody": "Packages were left half installed (a power cut during an update?). Nothing else can be installed until this is finished.",
+    "finish": "Finish the installation",
+    "busy": "Another package tool is at work on the NAS (apt or dpkg). An update started now waits for it, up to 10 minutes.",
+    "pendingTitle": {
+      "nasbuster": "Updating NasBuster…",
+      "system": "Updating the system…",
+      "configure": "Finishing the installation…"
+    },
+    "pendingBody": "Don't unplug the NAS. You can leave this page: the update goes on.",
+    "reconnecting": "NasBuster is restarting. This page reconnects by itself.",
+    "logLabel": "Output of the update",
+    "done": {
+      "nasbuster": "NasBuster {{version}} is installed.",
+      "system": "The system packages are installed.",
+      "configure": "The interrupted installation is finished."
+    },
+    "reloading": "This page reloads in a moment to load the new version.",
+    "reload": "Reload the page",
+    "failedTitle": "The update did not finish",
+    "failed": {
+      "locked": "Another package tool held the lock for the whole wait (10 minutes). Nothing was changed: try again once it is done.",
+      "interrupted": "An earlier installation was interrupted. Finish it with the button on this page, then start again.",
+      "removal": "apt wanted to remove a package to install this one, and NasBuster never removes a package. Nothing was changed. Over SSH: sudo apt full-upgrade.",
+      "unknown": "apt stopped with an error. Its last lines are below.",
+      "unread": "NasBuster could not read how the update ended: neither apt nor the helper answered for half an hour. The versions on this page are read again at the next search. Over SSH, sudo dpkg --audit tells whether an installation was left half way."
+    },
+    "unreadTitle": "How the update ended is not known",
+    "rebootTitle": "Restart advised",
+    "rebootBody": "A newer kernel is installed ({{newest}}); the NAS still runs {{running}}. The new one is used after a restart.",
+    "reboot": "Restart the NAS",
+    "rebootConfirmBody": "Shares and apps are cut while the NAS restarts, about a minute. A copy in progress is interrupted.",
+    "rebootConfirm": "Restart now",
+    "rebooting": "The NAS is restarting. This page reconnects by itself.",
+    "rebootTimeout": "The NAS did not restart within 5 minutes. Check that nothing holds it back, then try again.",
+    "checkFailedTitle": {
+      "signature": "A source's signature was refused",
+      "unreachable": "A package source did not answer",
+      "other": "The search for updates failed"
+    },
+    "checkFailedBody": {
+      "signature": "apt did not trust what a package source sent, and kept its previous lists. Nothing is ever installed from a source it cannot verify. If this lasts, the source's key has expired or the source was tampered with.",
+      "unreachable": "The NAS could not reach a package source: no Internet, or the source is down. What is shown comes from the last search that worked. NasBuster tries again within the hour.",
+      "other": "apt reported a problem. What is shown comes from the last search that worked. NasBuster tries again within the hour."
+    },
+    "checkLogLabel": "What apt said",
+    "readError": "The list of updates could not be read. NasBuster tries again within a minute.",
+    "notPackaged": "This NasBuster was not installed from its package repository: it cannot be updated from here.",
+    "badge": "Settings: an update of NasBuster is available",
+    "badgeInterrupted": "Settings: an installation was interrupted",
+    "jobs": {
+      "engine": "the installation of Docker",
+      "initramfs": "the rebuild of the boot image",
+      "app": "the deployment of an app ({{name}})",
+      "import": "a copy to {{name}}",
+      "replace": "a disk replacement ({{name}})",
+      "balance": "the restoration of redundancy ({{name}})",
+      "resync": "the verification of pool {{name}}",
+      "update": "the search for updates"
+    },
+    "ops": {
+      "system_set_hostname": "the change of the NAS's name",
+      "system_set_timezone": "the change of the time zone",
+      "pool_create": "the creation of a pool",
+      "disk_wipe": "the erasing of a disk",
+      "config_restore": "the restoration of the configuration",
+      "import_mount": "the opening of a disk to copy from",
+      "import_unmount": "the release of a disk copied from",
+      "import_copy": "the start of a copy",
+      "user_create": "the creation of a user",
+      "user_set_password": "a change of password",
+      "user_delete": "the deletion of a user",
+      "share_create": "the creation of a share",
+      "share_delete": "the deletion of a share",
+      "apps_engine_install": "the installation of Docker",
+      "apps_engine_remove": "the removal of Docker",
+      "app_deploy": "the deployment of an app",
+      "app_action": "the start or stop of an app",
+      "app_remove": "the removal of an app",
+      "app_orphan": "the cleanup of an orphan app",
+      "app_update": "the update of an app's images"
+    },
+    "demo": {
+      "title": "Simulate (demo)",
+      "hint": "Each button is followed by a search for updates, as if the daily one had passed.",
+      "newupdate": "Publish a version",
+      "cutupdate": "Cut an installation",
+      "failcheck": "Next search fails",
+      "lockupdate": "Next installation: lock held",
+      "removeupdate": "Next NasBuster: removal needed"
+    }
   }
 }

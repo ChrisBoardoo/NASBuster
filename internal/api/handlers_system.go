@@ -123,6 +123,7 @@ var helperStatus = map[string]int{
 	helper.CodeDiskResidual:     http.StatusConflict,
 	helper.CodePoolExists:       http.StatusConflict,
 	helper.CodePoolNotMounted:   http.StatusConflict,
+	helper.CodePoolStarting:     http.StatusConflict,
 	helper.CodePoolNotFound:     http.StatusNotFound,
 	helper.CodePoolMounted:      http.StatusConflict,
 	helper.CodePoolBusy:         http.StatusConflict,
@@ -151,6 +152,8 @@ var helperStatus = map[string]int{
 	helper.CodeJobRunning:       http.StatusConflict,
 	helper.CodeAppNotFound:      http.StatusNotFound,
 	helper.CodeEngineInUse:      http.StatusConflict,
+	helper.CodeEngineNoPool:     http.StatusConflict,
+	helper.CodeEngineUntied:     http.StatusConflict,
 	helper.CodeDiskTooSmall:     http.StatusBadRequest,
 	helper.CodeUserExists:       http.StatusConflict,
 	helper.CodeUserNameTaken:    http.StatusConflict,
@@ -159,6 +162,11 @@ var helperStatus = map[string]int{
 	helper.CodeShareMissing:     http.StatusConflict,
 	helper.CodeSnapshotExist:    http.StatusConflict,
 	helper.CodeSnapshotNone:     http.StatusNotFound,
+	// Updates (ADR-0041): refusals the page explains, not failures.
+	helper.CodeSystemBusy:        http.StatusConflict,
+	helper.CodeUpdating:          http.StatusConflict,
+	helper.CodeUpdateInterrupted: http.StatusConflict,
+	helper.CodeUpdateNothing:     http.StatusConflict,
 }
 
 // helperError maps helper failures to API errors and records real failures
@@ -186,12 +194,18 @@ func (s *Server) respondHelperError(w http.ResponseWriter, action string, err er
 		return false
 	default:
 		s.d.Logger.Error("helper failed", "action", action, "err", err)
-		// The technical cause helps the administrator (the only kind of user).
+		// The technical cause helps the administrator (the only kind of user),
+		// and so does what the helper names for the page: the services a
+		// repair left stopped (params.stopped).
 		msg := "Privileged operation failed"
-		if errors.As(err, &he) && he.Message != "" {
-			msg = he.Message
+		var params map[string]any
+		if errors.As(err, &he) {
+			if he.Message != "" {
+				msg = he.Message
+			}
+			params = he.Params
 		}
-		writeError(w, http.StatusBadGateway, "helper.failed", msg, nil)
+		writeError(w, http.StatusBadGateway, "helper.failed", msg, params)
 		return true
 	}
 }

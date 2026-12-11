@@ -19,7 +19,31 @@ LAB_PASSWORD="lab-password-123" # lab only, never used anywhere real
 work="$(mktemp -d)"
 jar="$work/cookies"
 fails=0
-trap 'for l in "${loops[@]:-}"; do [ -n "$l" ] && losetup -d "$l"; done; rm -rf "$work" /var/lib/cwnsb-lab/smoke-*.img' EXIT
+# Globals: the EXIT trap reads them after everything else is gone.
+made=() loops=() pool_loops=() fl=()
+cleanup() {
+  # A run cut short would leave its NAS accounts in the lab: they end up in
+  # the next configuration backup, and in the tests that restore one. Only
+  # the accounts this run saw created (201), never one that was there before
+  # under the same name, and only if they look like its own.
+  for u in "${made[@]:-}"; do
+    if [[ "$u" =~ ^sm[ab][0-9]+$ ]] && getent passwd "$u" >/dev/null; then
+      smbpasswd -x "$u" >/dev/null 2>&1
+      userdel "$u" 2>/dev/null && echo "  cleanup: removed the NAS account $u"
+    fi
+  done
+  # Every loop device of this run, the pools' and the failure test's too
+  # (their images are removed below: left attached, they would stay behind as
+  # "(deleted)"). One was detached on purpose midway, and its name may have
+  # been taken since: only a loop still backed by an image of the smoke test.
+  for l in "${loops[@]:-}" "${pool_loops[@]:-}" "${fl[@]:-}"; do
+    case "$(losetup -n -O BACK-FILE "$l" 2>/dev/null)" in
+      /var/lib/cwnsb-lab/smoke-*) losetup -d "$l" ;;
+    esac
+  done
+  rm -rf "$work" /var/lib/cwnsb-lab/smoke-*.img
+}
+trap cleanup EXIT
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fails=$((fails + 1)); }
@@ -116,7 +140,7 @@ fi
 expect "unknown disk" "$(req GET /storage/disks/wwn-0xdeadbeef/smart)" 404 'storage.disk_not_found'
 
 echo "== Pools (real partitioning, Btrfs RAID1 and systemd mount on lab loops)"
-pool_loops=() # left in place on purpose: tools/lab/reset.sh cleans pools up
+pool_loops=() # detached by the EXIT trap, once the pools are destroyed
 for i in 1 2; do
   img="/var/lib/cwnsb-lab/smoke-pool-$RANDOM-$i.img"
   truncate -s 1G "$img"
@@ -144,8 +168,12 @@ echo "== Users and SMB shares (real accounts, real Samba, real smbclient)"
 suffix=$RANDOM
 alice="sma$suffix" bob="smb$suffix" share="smoke$suffix"
 pwa="alice long password" pwb="bob long password"
-expect "NAS user (rw) created" "$(req POST /users "{\"name\":\"$alice\",\"password\":\"$pwa\"}")" 201 "\"name\":\"$alice\""
-expect "NAS user (ro) created" "$(req POST /users "{\"name\":\"$bob\",\"password\":\"$pwb\"}")" 201 "\"name\":\"$bob\""
+out=$(req POST /users "{\"name\":\"$alice\",\"password\":\"$pwa\"}")
+expect "NAS user (rw) created" "$out" 201 "\"name\":\"$alice\""
+[ "${out%% *}" = 201 ] && made+=("$alice")
+out=$(req POST /users "{\"name\":\"$bob\",\"password\":\"$pwb\"}")
+expect "NAS user (ro) created" "$out" 201 "\"name\":\"$bob\""
+[ "${out%% *}" = 201 ] && made+=("$bob")
 expect "system account refused" "$(req POST /users '{"name":"root","password":"long enough pw"}')" 400 'validation.user_name'
 expect "share created on the pool" "$(req POST /shares "{\"name\":\"$share\",\"pool\":\"$pool\",\"access\":[{\"user\":\"$alice\",\"mode\":\"rw\"},{\"user\":\"$bob\",\"mode\":\"ro\"}]}")" 201 "\"path\":\"/srv/cwnsb/$pool/$share\""
 sleep 1
@@ -314,6 +342,8 @@ for id in "$pa" "$pb" "$fa" "$fc"; do
   grep -q "\"id\":\"$id\"[^}]*\"role\":\"available\"" <<<"${disks#* }" && pass "$id available again" || fail "$id available again"
 done
 [ ! -e "/etc/systemd/system/srv-cwnsb-$pool.mount" ] && pass "mount unit removed" || fail "mount unit removed"
+expect "last NAS user deleted" "$(req DELETE "/users/$alice")" 204
+getent passwd "$alice" >/dev/null && fail "NAS account gone from the system" || pass "NAS account gone from the system"
 
 echo "== Onboarding & audit"
 expect "onboarding saved" "$(req PUT /onboarding '{"completed":false,"currentStep":"disks","completedSteps":["welcome","health","account","identity"]}')" 200 '"currentStep":"disks"'

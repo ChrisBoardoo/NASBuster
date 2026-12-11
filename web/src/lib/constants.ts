@@ -41,6 +41,8 @@ export const NEW_POOL_PATH = '/storage/pools/new'
 /** Apps (ADR-0013): the list every 5 s, every 2 s while a job (deployment, update) runs. */
 export const APPS_POLL_MS = 5000
 export const JOB_POLL_MS = 2000
+/** After "Start Docker" answered "still starting": how long the page waits before offering the start again. */
+export const ENGINE_START_WAIT_MS = 2 * 60 * 1000
 /** Docker's own RAM once installed, even with no app (ADR-0013, measured in the lab). */
 export const DOCKER_RAM_MB = 150
 export const APP_LOG_TAIL = 200

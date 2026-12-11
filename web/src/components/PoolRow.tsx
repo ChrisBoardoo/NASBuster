@@ -43,7 +43,7 @@ import { diskTitle } from './DiskRow'
 import { Icon } from './Icon'
 import { Meter } from './Meter'
 import { Notice } from './Notice'
-import { PoolRepair, type ReassembleOutcome, StoppedServices } from './PoolRepair'
+import { PoolRepair, type ReassembleOutcome, ServicesNotRunning, StoppedServices } from './PoolRepair'
 import { StatusLabel } from './StatusLabel'
 import { PosterNumber } from './Typography'
 
@@ -83,7 +83,8 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
         isRebuilding(status) ||
         status.balance ||
         status.repairNeeded ||
-        status.resyncNeeded),
+        status.resyncNeeded ||
+        status.startingDegraded),
   )
   const [pollEpoch, setPollEpoch] = useState(0)
   const [timedOut, setTimedOut] = useState(false)
@@ -125,10 +126,11 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
     setPollEpoch((n) => n + 1)
   }, [name, listed])
 
-  // The end of a reassembly. A success always shows: its card is gone. A failure shows in
-  // the form while that card is there; it may also have left the pool unmounted ("changed",
-  // helper.failed), so the pool is read again, and only if the card is gone does the row
-  // keep the failure. Decided once, right after the attempt: never a late, stale notice.
+  // The end of a reassembly, a failed "take it back", or a pool brought back without the
+  // services that need it. A success always shows: its card is gone. A failure shows in the form while that card is there; it may also have left the
+  // pool unmounted ("changed", helper.failed), so the pool is read again, and only if the
+  // card is gone does the row keep the failure. Decided once, right after the attempt: never
+  // a late, stale notice.
   const reassembled = useCallback(
     (result: ReassembleOutcome) => {
       if (result.ok) {
@@ -138,7 +140,7 @@ export function PoolRow({ pool: listed, disks, onChanged, onDestroyed }: PoolRow
       void getPool(name).then(
         (fresh) => {
           setLive({ from: listed, pool: fresh })
-          if (repairKind(fresh.status, memberViews(fresh, disks)) !== 'reassemble') setOutcome(result)
+          if (repairKind(fresh.status, memberViews(fresh, disks)) !== (result.during ?? 'reassemble')) setOutcome(result)
         },
         () => undefined,
       )
@@ -311,7 +313,7 @@ function CapacityBlock({ name, total, used, free, ratio }: { name: string; total
   )
 }
 
-// What the last reassembly did. Its card is gone by then (the array is no longer broken, or
+// What the last repair did (a reassembly; or any repair that left services stopped). Its card is gone by then (the array is no longer broken, or
 // the pool is now unmounted): this notice stays until closed, takes the focus, and is read out.
 function ReassembleNotice({
   outcome,
@@ -335,18 +337,27 @@ function ReassembleNotice({
   )
 
   if (!outcome.ok) {
+    const during = outcome.during ?? 'reassemble'
     return (
       <div ref={ref} tabIndex={-1} className="flex flex-col gap-4">
         {/* Not an alert: the focus already brings the reader here, an alert would say it twice. */}
-        <Notice status="crit" title={t('repair.reassemble.failedTitle')} actions={close}>
+        <Notice status="crit" title={t(`repair.${during}.failedTitle`)} actions={close}>
           <span className="text-foreground">{errorMessage(outcome.error)}</span>
         </Notice>
-        <StoppedServices error={outcome.error} />
+        <StoppedServices error={outcome.error} during={during} />
       </div>
     )
   }
 
-  const { reAdded, leftOut } = outcome.result
+  if (outcome.result === null) {
+    return (
+      <div ref={ref} tabIndex={-1} className="flex flex-col gap-4">
+        <ServicesNotRunning services={outcome.stopped} actions={close} />
+      </div>
+    )
+  }
+
+  const { reAdded, leftOut, stopped } = outcome.result
   // By disk when the disk list knows them, else as the server named them ("sdc1").
   const left = membersOfPartitions(members, leftOut)
   const leftNames = left.length === leftOut.length ? left.map((m) => memberLabel(m, t('common.unknown'))) : leftOut
@@ -368,6 +379,7 @@ function ReassembleNotice({
           </span>
         </Notice>
       )}
+      <ServicesNotRunning services={stopped} />
     </div>
   )
 }

@@ -116,8 +116,24 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	// The caller sends one line, then only reads: the connection ending
+	// means it left (its call timed out). A wait for a lock ends then
+	// (callerGone); work already under way does not, it is never cut halfway.
+	_ = conn.SetReadDeadline(time.Time{})
+	gone, leave := context.WithCancel(context.Background())
+	defer leave()
+	go func() {
+		defer leave()
+		var b [1]byte
+		for {
+			if _, err := conn.Read(b[:]); err != nil {
+				return
+			}
+		}
+	}()
+
 	start := time.Now()
-	result, opErr := s.Ops.Dispatch(ctx, req)
+	result, opErr := s.Ops.Dispatch(withCaller(ctx, gone), req)
 	attrs := []any{"op", req.Op, "actor", req.Actor, "uid", uid, "duration", time.Since(start).Round(time.Millisecond)}
 	if opErr != nil {
 		s.Logger.Warn("operation failed", append(attrs, "code", opErr.Code, "error", opErr.Message)...)

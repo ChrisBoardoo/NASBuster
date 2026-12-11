@@ -82,6 +82,14 @@ const (
 	OpAppLogs       = "app.logs"
 	OpAppUpdate     = "app.update"
 	OpEngineRemove  = "apps.engine_remove"
+	OpEngineStart   = "apps.engine_start" // start a stopped Docker, its pool mounted
+
+	// Updates from the interface (ADR-0041).
+	OpUpdateRefresh = "system.update_refresh" // apt-get update, in a unit
+	OpUpdateStatus  = "system.update_status"  // what apt would do; nothing is installed
+	OpUpdateNotes   = "system.update_notes"   // release notes of the version apt would install
+	OpUpdateStart   = "system.update_start"   // one of three fixed commands, in a unit
+	OpReboot        = "system.reboot"
 )
 
 // Error codes returned by the helper. Validation codes match the API ones.
@@ -107,6 +115,7 @@ const (
 	CodeDiskTooSmall    = "storage.disk_too_small"
 	CodePoolExists      = "storage.pool_exists"
 	CodePoolNotMounted  = "storage.pool_not_mounted"
+	CodePoolStarting    = "storage.pool_starting" // Debian is about to run the array (mdadm-last-resort)
 	CodePoolNotFound    = "storage.pool_not_found"
 	CodePoolMounted     = "storage.pool_mounted"
 	CodePoolBusy        = "storage.pool_busy"
@@ -139,6 +148,26 @@ const (
 	CodeJobRunning      = "apps.job_running"
 	CodeAppNotFound     = "apps.not_found"
 	CodeEngineInUse     = "apps.engine_in_use"
+	// CodeEngineNoPool: Docker's data is not on a pool NasBuster set (a
+	// daemon.json of the admin's own): where it would write cannot be checked.
+	CodeEngineNoPool = "apps.engine_no_pool"
+	// CodeEngineUntied: docker.service no longer requires the mount of the
+	// pool that holds its data (the drop-in removed or overridden): started,
+	// it would not stop with its pool, and would then write to the SD card.
+	CodeEngineUntied = "apps.engine_untied"
+
+	// CodeSystemBusy: an update or a restart now would cut something under
+	// way (params.jobs: its units; params.pools: pools being worked on;
+	// params.arrays: md arrays rebuilding; params.dpkg: another package tool).
+	CodeSystemBusy = "system.busy"
+	// CodeUpdating: the other way round: what an update would cut does not
+	// start while one installs.
+	CodeUpdating = "system.updating"
+	// CodeUpdateInterrupted: dpkg left packages half installed (a power cut):
+	// "finish the update" comes first.
+	CodeUpdateInterrupted = "system.update_interrupted"
+	// CodeUpdateNothing: nothing to finish, or not the version apt would install.
+	CodeUpdateNothing = "system.update_nothing"
 
 	// CodeMachineAccountDenied covers every refusal of OpMachineAccountVerify
 	// (unknown account, not an administrator, wrong password, locked account):
@@ -278,6 +307,18 @@ type PoolReassembleResult struct {
 	ReAdded []string `json:"reAdded"` // left out by mdadm, taken back (bitmap, else a rebuild)
 	LeftOut []string `json:"leftOut"` // left out, and still out: the pool runs degraded
 	Mounted bool     `json:"mounted"`
+	// Stopped: the services that need the pool and do not run although it is
+	// mounted again (their start failed, or is not over).
+	Stopped []string `json:"stopped"`
+}
+
+// PoolMountResult answers OpPoolMountDegraded.
+type PoolMountResult struct {
+	Mounted bool `json:"mounted"`
+	// Stopped: the services that need the pool and do not run although it is
+	// mounted (their start failed or is not over, or systemd does not show the
+	// mount). The next boot starts them.
+	Stopped []string `json:"stopped"`
 }
 
 // JournalPersistArgs asks for the system journal to be kept across reboots, or
@@ -313,6 +354,8 @@ type PoolUnitsResult struct {
 type PoolResumeResult struct {
 	Remounted     bool `json:"remounted"`
 	ResyncStarted bool `json:"resyncStarted"` // conversion of single chunks, then a scrub
+	// Stopped: the services stopped for the remount that do not run again.
+	Stopped []string `json:"stopped"`
 }
 
 // PoolReplaceArgs replaces member Old (missing, faulty or failing) with the blank disk New.
@@ -343,6 +386,23 @@ type EngineStatus struct {
 	// takes it back, containers included.
 	DataPools []EngineData `json:"dataPools"`
 }
+
+// EngineStartResult answers OpEngineStart: what systemd says of docker.service
+// once the start was asked for.
+type EngineStartResult struct {
+	Active bool   `json:"active"`
+	State  string `json:"state"` // active, activating (still starting), failed, inactive; "" if systemd did not answer
+	Pool   string `json:"pool"`  // the pool of Docker's data, read mounted before the start
+	// Result is systemd's word on why the unit does not run, read only then:
+	// ResultStartLimit, "exit-code"… "success" tells nothing (a start that a
+	// dependency stopped, a unit systemd does not know); "" if not read.
+	Result string `json:"result"`
+}
+
+// ResultStartLimit is systemd's Result of a unit whose start was refused
+// because it was started too often: Debian's docker.service allows 3 starts a
+// minute, successful ones included (tools/lab/probe-services.sh).
+const ResultStartLimit = "start-limit-hit"
 
 // EngineData is a Docker data folder on a pool, and how many containers it holds.
 type EngineData struct {
@@ -588,6 +648,17 @@ type ShareCreateArgs struct {
 // smb.conf itself from it: no configuration text ever crosses the boundary.
 type SMBApplyArgs struct {
 	Shares []shares.Share `json:"shares"`
+}
+
+// SMBApplyResult answers OpSMBApply. Shares counts the shares written to
+// smb.conf. Unmounted names those among them whose pool is not mounted:
+// Samba cannot open them until it is. Withheld names the shares left out
+// because their pool is not mounted while their directory exists (it would
+// be on the SD card), or because something else is mounted in its place.
+type SMBApplyResult struct {
+	Shares    int      `json:"shares"`
+	Unmounted []string `json:"unmounted"`
+	Withheld  []string `json:"withheld"`
 }
 
 // SMBSessionsResult answers OpSMBSessions.

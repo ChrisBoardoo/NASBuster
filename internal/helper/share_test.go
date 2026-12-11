@@ -4,6 +4,7 @@ package helper
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -255,8 +256,9 @@ func TestSMBApplyRefuses(t *testing.T) {
 	cases := map[string][]shares.Share{
 		"user not a NAS user": {{Name: "photos", Pool: "tank", Access: []shares.Access{{User: "webadmin", Mode: shares.ReadWrite}}}},
 		"missing dir":         {{Name: "films", Pool: "tank"}},
-		"pool unmounted":      {{Name: "photos", Pool: "data"}},
 		"injection":           {{Name: "x\n[global]", Pool: "tank"}},
+		"bad pool name":       {{Name: "photos", Pool: "../etc"}},
+		"unmounted, bad user": {{Name: "films", Pool: "data", Access: []shares.Access{{User: "webadmin", Mode: shares.ReadWrite}}}},
 	}
 	for name, desired := range cases {
 		e := newShareEnv(t)
@@ -268,6 +270,88 @@ func TestSMBApplyRefuses(t *testing.T) {
 		after, _ := e.files.ReadFile("/etc/samba/smb.conf")
 		if string(before) != string(after) || len(e.ran("systemctl")) != 0 {
 			t.Errorf("%s: smb.conf changed or Samba reloaded after a refusal", name)
+		}
+	}
+}
+
+// A pool not mounted yet (Debian starts a degraded parity array 30 s after
+// boot, seen on the Pi 5) or kept down by a missing disk must not block
+// Samba for every other share. Its shares stay in smb.conf: Samba refuses to
+// open a path that does not exist, and serves it again once the pool is back.
+// But a share directory present while its pool is not mounted lives on the
+// SD card: that share is withheld, never served.
+func TestSMBApplyKeepsSharesOfAnUnmountedPool(t *testing.T) {
+	desired := []shares.Share{
+		{Name: "photos", Pool: "tank", Access: []shares.Access{{User: "alice", Mode: shares.ReadWrite}}},
+		{Name: "films", Pool: "data", Access: []shares.Access{{User: "alice", Mode: shares.ReadOnly}}},
+	}
+	e := newShareEnv(t)
+	res, err := e.ops.smbApply(context.Background(), SMBApplyArgs{Shares: desired})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, _ := e.files.ReadFile("/etc/samba/smb.conf")
+	if !strings.Contains(string(conf), "[photos]") || !strings.Contains(string(conf), "[films]") {
+		t.Fatalf("smb.conf = %s", conf)
+	}
+	if res.Shares != 2 || !slices.Equal(res.Unmounted, []string{"films"}) || len(res.Withheld) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+
+	e = newShareEnv(t)
+	e.files.MkdirAll("/srv/cwnsb/data/films", 0) // on the SD card: the pool is not mounted
+	res, err = e.ops.smbApply(context.Background(), SMBApplyArgs{Shares: desired})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, _ = e.files.ReadFile("/etc/samba/smb.conf")
+	if !strings.Contains(string(conf), "[photos]") || strings.Contains(string(conf), "[films]") {
+		t.Fatalf("a share on the SD card is served: %s", conf)
+	}
+	if res.Shares != 1 || len(res.Unmounted) != 0 || !slices.Equal(res.Withheld, []string{"films"}) {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+// Something else than the pool's Btrfs mounted on its mount point is not the
+// pool: its shares are withheld.
+func TestSMBApplyWithholdsSharesOnAForeignMount(t *testing.T) {
+	e := newShareEnv(t)
+	e.run.Handle("findmnt", func(args []string) (sysexec.Result, error) {
+		return sysexec.Result{Stdout: []byte(`{"filesystems":[{"target":"/srv/cwnsb/tank","source":"/dev/sdz1","fstype":"ext4","uuid":"u"}]}`)}, nil
+	})
+	res, err := e.ops.smbApply(context.Background(), SMBApplyArgs{Shares: []shares.Share{{Name: "photos", Pool: "tank"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf, _ := e.files.ReadFile("/etc/samba/smb.conf"); strings.Contains(string(conf), "[photos]") || !slices.Equal(res.Withheld, []string{"photos"}) {
+		t.Fatalf("result = %+v, smb.conf = %s", res, conf)
+	}
+}
+
+// Only findmnt's own "nothing mounted here" (exit 1, no output) means
+// unmounted. When it cannot tell, a mounted pool could lose its shares: the
+// apply is refused and the previous smb.conf kept.
+func TestSMBApplyRefusesWhenTheMountCannotBeTold(t *testing.T) {
+	for name, answer := range map[string]func() (sysexec.Result, error){
+		"no answer": func() (sysexec.Result, error) { return sysexec.Result{ExitCode: -1}, errors.New("signal: killed") },
+		"an error": func() (sysexec.Result, error) {
+			return sysexec.Result{ExitCode: 1, Stderr: []byte("findmnt: can't read /proc/self/mountinfo")}, nil
+		},
+		"other code": func() (sysexec.Result, error) { return sysexec.Result{ExitCode: 2}, nil },
+		"unreadable": func() (sysexec.Result, error) { return sysexec.Result{Stdout: []byte("{")}, nil },
+		"other target": func() (sysexec.Result, error) {
+			return sysexec.Result{Stdout: []byte(`{"filesystems":[{"target":"/srv","fstype":"ext4"}]}`)}, nil
+		},
+	} {
+		e := newShareEnv(t)
+		e.run.Handle("findmnt", func([]string) (sysexec.Result, error) { return answer() })
+		before, _ := e.files.ReadFile("/etc/samba/smb.conf")
+		if _, err := e.ops.smbApply(context.Background(), SMBApplyArgs{Shares: []shares.Share{{Name: "photos", Pool: "tank"}}}); err == nil {
+			t.Fatalf("%s: applied without knowing whether the pool is mounted", name)
+		}
+		if after, _ := e.files.ReadFile("/etc/samba/smb.conf"); string(before) != string(after) || len(e.ran("systemctl")) != 0 {
+			t.Fatalf("%s: smb.conf changed", name)
 		}
 	}
 }

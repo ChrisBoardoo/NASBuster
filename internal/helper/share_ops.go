@@ -3,7 +3,9 @@
 package helper
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"path"
@@ -201,39 +203,92 @@ func (o *Ops) shareCreate(ctx context.Context, a ShareCreateArgs) (map[string]st
 	return map[string]string{"path": path, "group": group}, nil
 }
 
+// poolMountFS tells the file system type mounted on a pool's mount point, ""
+// when findmnt answers that nothing is (exit 1, no output: seen in the lab).
+// known is false when it cannot tell: the tool failed or was cut, another
+// exit code, an error message, or an answer about another target.
+func (o *Ops) poolMountFS(ctx context.Context, mnt string) (fsType string, known bool) {
+	res, err := o.Run.Run(ctx, "findmnt", "-J", "-o", "TARGET,SOURCE,FSTYPE,UUID", "--mountpoint", mnt)
+	switch {
+	case err != nil:
+		return "", false
+	case res.ExitCode == 1 && len(bytes.TrimSpace(res.Stdout)) == 0 && len(bytes.TrimSpace(res.Stderr)) == 0:
+		return "", true
+	case res.ExitCode != 0:
+		return "", false
+	}
+	var out struct {
+		Filesystems []struct {
+			Target string `json:"target"`
+			FSType string `json:"fstype"`
+		} `json:"filesystems"`
+	}
+	if json.Unmarshal(res.Stdout, &out) != nil || len(out.Filesystems) == 0 || out.Filesystems[0].Target != mnt {
+		return "", false
+	}
+	return out.Filesystems[0].FSType, true
+}
+
 // smbApply renders smb.conf from the structured desired state, validates it
 // with testparm, swaps it in atomically (keeping the previous version) and
 // reloads Samba. No configuration text comes from the caller.
-func (o *Ops) smbApply(ctx context.Context, a SMBApplyArgs) (map[string]int, *Error) {
+//
+// A pool that is not mounted does not block the others: at boot, Debian
+// starts a parity array missing a disk only 30 s later (mdadm-last-resort,
+// seen on the Pi 5), and a pool may stay down for days. Its shares are kept:
+// Samba refuses a path that does not exist, and serves it again as soon as
+// the pool is mounted. A share whose directory exists while its pool is not
+// mounted is on the SD card, and something else than the pool's Btrfs on its
+// mount point is not the pool: those shares are withheld.
+func (o *Ops) smbApply(ctx context.Context, a SMBApplyArgs) (SMBApplyResult, *Error) {
+	out := SMBApplyResult{Unmounted: []string{}, Withheld: []string{}}
+	mounts := map[string]string{} // pool -> fstype, "" when not mounted
+	served := make([]shares.Share, 0, len(a.Shares))
 	for _, s := range a.Shares {
 		if err := s.Validate(); err != nil {
-			return nil, errorf(CodeInvalidArgs, "%v", err)
-		}
-		if err := o.requireMountedPool(ctx, s.Pool); err != nil {
-			return nil, err
-		}
-		if !o.Files.Exists(shares.SharePath(s.Pool, s.Name)) {
-			return nil, errorf(CodeShareMissing, "share %s has no directory", s.Name)
+			return out, errorf(CodeInvalidArgs, "%v", err)
 		}
 		for _, acc := range s.Access {
 			if err := o.requireNASUser(ctx, acc.User); err != nil {
-				return nil, err
+				return out, err
 			}
 		}
+		fsType, seen := mounts[s.Pool]
+		if !seen {
+			var known bool
+			if fsType, known = o.poolMountFS(ctx, storage.MountPoint(s.Pool)); !known {
+				// A mounted pool would lose its shares: keep the smb.conf in place.
+				return out, errorf(CodeFailed, "cannot tell whether pool %s is mounted", s.Pool)
+			}
+			mounts[s.Pool] = fsType
+		}
+		dir := o.Files.Exists(shares.SharePath(s.Pool, s.Name))
+		switch {
+		case fsType == "btrfs" && !dir:
+			return out, errorf(CodeShareMissing, "share %s has no directory", s.Name)
+		case fsType == "btrfs":
+		case fsType == "" && !dir:
+			out.Unmounted = append(out.Unmounted, s.Name)
+		default:
+			o.Logger.Warn("share withheld from Samba: its pool is not mounted", "share", s.Name, "pool", s.Pool, "mounted", fsType)
+			out.Withheld = append(out.Withheld, s.Name)
+			continue
+		}
+		served = append(served, s)
 	}
-	conf, err := shares.Render(a.Shares)
+	conf, err := shares.Render(served)
 	if err != nil {
-		return nil, errorf(CodeInvalidArgs, "%v", err)
+		return out, errorf(CodeInvalidArgs, "%v", err)
 	}
 
 	tmp := o.SMBConf + ".cwnsb-new"
 	if err := o.Files.WriteFile(tmp, []byte(conf), 0o644); err != nil {
-		return nil, errorf(CodeFailed, "write %s: %v", tmp, err)
+		return out, errorf(CodeFailed, "write %s: %v", tmp, err)
 	}
 	defer o.Files.Remove(tmp)
 	res, runErr := o.Run.Run(ctx, "testparm", "-s", tmp)
 	if runErr != nil || res.ExitCode != 0 {
-		return nil, errorf(CodeFailed, "testparm rejected the configuration: %s", firstLine(res.Stderr))
+		return out, errorf(CodeFailed, "testparm rejected the configuration: %s", firstLine(res.Stderr))
 	}
 
 	current, readErr := o.Files.ReadFile(o.SMBConf)
@@ -241,13 +296,13 @@ func (o *Ops) smbApply(ctx context.Context, a SMBApplyArgs) (map[string]int, *Er
 		orig := o.SMBConf + ".cwnsb-orig"
 		if !strings.HasPrefix(string(current), shares.Header) && !o.Files.Exists(orig) {
 			if err := o.Files.WriteFile(orig, current, 0o644); err != nil {
-				return nil, errorf(CodeFailed, "back up the original smb.conf: %v", err)
+				return out, errorf(CodeFailed, "back up the original smb.conf: %v", err)
 			}
 		}
 		_ = o.Files.WriteFile(o.SMBConf+".cwnsb-prev", current, 0o644)
 	}
 	if err := o.Files.WriteFile(o.SMBConf, []byte(conf), 0o644); err != nil {
-		return nil, errorf(CodeFailed, "write smb.conf: %v", err)
+		return out, errorf(CodeFailed, "write smb.conf: %v", err)
 	}
 	// Our smb.conf disables NetBIOS, but the samba package started nmbd before
 	// we took the file over. Debian's nmbd.service only starts when NetBIOS is
@@ -264,9 +319,10 @@ func (o *Ops) smbApply(ctx context.Context, a SMBApplyArgs) (map[string]int, *Er
 		action = "restart"
 	}
 	if err := o.check(ctx, "systemctl", action, "smbd"); err != nil {
-		return nil, err
+		return out, err
 	}
-	return map[string]int{"shares": len(a.Shares)}, nil
+	out.Shares = len(served)
+	return out, nil
 }
 
 func (o *Ops) smbSessions(ctx context.Context) (SMBSessionsResult, *Error) {

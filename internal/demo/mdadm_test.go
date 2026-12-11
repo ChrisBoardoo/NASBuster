@@ -3,8 +3,10 @@
 package demo
 
 import (
+	"errors"
 	"io/fs"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -134,7 +136,8 @@ func TestRepairIsRefusedWhileMDWorks(t *testing.T) {
 	e.refused(1, "mdadm: failed to write 'repair' to '/sys/block/md127/md//sync_action' (Device or resource busy)", "--action=repair", tank)
 	e.refused(1, "mdadm: Count not set action for /dev/md127 to repair: Device or resource busy", "--action=repair", "/dev/md127")
 	// The window cannot move either.
-	if err := e.s.WriteSysfs("/sys/block/md127/md/sync_min", []byte("0")); err == nil || !strings.Contains(err.Error(), "busy") {
+	// With the kernel's own error, which the helper reads (not a text).
+	if err := e.s.WriteSysfs("/sys/block/md127/md/sync_min", []byte("0")); !errors.Is(err, syscall.EBUSY) {
 		t.Fatalf("sync_min written during a repair: %v", err)
 	}
 	e.clock = e.clock.Add(simRepairTime)
@@ -328,4 +331,53 @@ func TestRebuildAndStoppedArray(t *testing.T) {
 	if strings.Contains(mdstat, "recovery") || !strings.Contains(mdstat, "[3/2] [UU_]") {
 		t.Fatalf("a rebuild went on without its disk:\n%s", mdstat)
 	}
+}
+
+// The mount unit of a parity pool mounts what its array serves. Without the
+// array there is no device (systemd waits, then gives up); on a broken array
+// the mount itself fails. The demo used to mount both (R16): kinder than the
+// kernel. Messages of systemd 257, tools/lab/probe-services.sh.
+func TestMountUnitNeedsARunningArray(t *testing.T) {
+	const unit = "srv-cwnsb-tank.mount"
+	start := func(e *mdEnv, code int, words string) {
+		t.Helper()
+		res, err := e.s.sim.systemctl([]string{"start", unit})
+		if err != nil || res.ExitCode != code || !strings.Contains(string(res.Stderr), words) {
+			t.Fatalf("start: exit %d %q %v, want exit %d with %q", res.ExitCode, res.Stderr, err, code, words)
+		}
+		if mounted := e.s.sim.isMounted("tank"); mounted != (code == 0) {
+			t.Fatalf("after a start that exits %d, mounted = %v", code, mounted)
+		}
+	}
+
+	// Broken: two members of three are gone, the array is still there.
+	e := newMDEnv(t)
+	e.unmount()
+	for _, id := range []string{diskB, diskC} {
+		e.fault("unplug", id)
+	}
+	if !strings.Contains(e.read("proc/mdstat"), "md127 : broken raid5") {
+		t.Fatalf("not broken: %s", e.read("proc/mdstat"))
+	}
+	start(e, 1, `Job failed. See "journalctl -xe" for details.`)
+
+	// Stopped: no array, no device.
+	e = newMDEnv(t)
+	e.unmount()
+	e.ok(e.s.sim.mdadm, "--stop", "/dev/md127")
+	start(e, 1, "A dependency job for "+unit+" failed. See 'journalctl -xe' for details.")
+
+	// Assembled again, the unit mounts; one member short too (md serves it).
+	e.ok(e.s.sim.mdadm, "--assemble", "--run", tank)
+	start(e, 0, "")
+	e.unmount()
+	e.fault("unplug", diskC)
+	start(e, 0, "")
+
+	// Stopped with two members gone: mdadm cannot start it, nothing mounts.
+	e.unmount()
+	e.fault("unplug", diskB)
+	e.ok(e.s.sim.mdadm, "--stop", "/dev/md127")
+	e.refused(1, "mdadm: "+tank+" assembled from 1 drive - not enough to start the array.", "--assemble", "--run", tank)
+	start(e, 1, "A dependency job for "+unit+" failed.")
 }

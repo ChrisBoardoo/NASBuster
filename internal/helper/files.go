@@ -4,6 +4,8 @@ package helper
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -21,6 +23,10 @@ type Files interface {
 	// MkdirAllIn creates root/rel, never leaving root: not even through a
 	// symbolic link (one a container planted in its folder).
 	MkdirAllIn(root, rel string, perm fs.FileMode) error
+	// ReadFileIn reads root/rel, a regular file of at most max bytes, never
+	// leaving root, not even through a symbolic link: for a file somebody
+	// else wrote (a package's).
+	ReadFileIn(root, rel string, max int64) ([]byte, error)
 	Remove(path string) error              // file or empty directory
 	ReadDir(path string) ([]string, error) // entry names, sorted
 }
@@ -45,6 +51,32 @@ func (OSFiles) MkdirAllIn(root, rel string, perm fs.FileMode) error {
 	}
 	defer r.Close()
 	return r.MkdirAll(rel, perm)
+}
+func (OSFiles) ReadFileIn(root, rel string, max int64) ([]byte, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	// Lstat: a link is refused even when it points inside the folder.
+	if info, err := r.Lstat(rel); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", rel)
+	}
+	f, err := r.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("%s: more than %d bytes", rel, max)
+	}
+	return b, nil
 }
 func (OSFiles) ReadDir(p string) ([]string, error) {
 	entries, err := os.ReadDir(p)
@@ -109,6 +141,14 @@ func (m *MemFiles) MkdirAll(p string, _ fs.FileMode) error {
 
 func (m *MemFiles) MkdirAllIn(root, rel string, perm fs.FileMode) error {
 	return m.MkdirAll(path.Join(root, rel), perm)
+}
+
+func (m *MemFiles) ReadFileIn(root, rel string, max int64) ([]byte, error) {
+	b, err := m.ReadFile(path.Join(root, rel))
+	if err == nil && int64(len(b)) > max {
+		return nil, fmt.Errorf("%s: more than %d bytes", rel, max)
+	}
+	return b, err
 }
 
 func (m *MemFiles) Remove(p string) error {

@@ -134,8 +134,10 @@ func TestLabConfigBackupRestore(t *testing.T) {
 		t.Fatalf("database left for the daemon: %v", err)
 	}
 
-	// A second restore: everything is already right, nothing conflicts.
-	if out, rerr := l.ops.configRestore(ctx, RestoreArgs{Pool: pool, Name: res.Name}); rerr != nil || len(out.Conflicts) != 0 || len(out.Users) != 1 {
+	// A second restore: everything is already right, nothing conflicts. The
+	// test's own account is looked for, not counted: an account left in the
+	// lab by another run is in the backup too, and says nothing of this code.
+	if out, rerr := l.ops.configRestore(ctx, RestoreArgs{Pool: pool, Name: res.Name}); rerr != nil || len(out.Conflicts) != 0 || !slices.Contains(out.Users, user) {
 		t.Fatalf("second restore = %+v %v", out, rerr)
 	}
 }

@@ -145,6 +145,7 @@ export function mdDown(md: MdStatus): boolean {
 export type RepairKind =
   | 'reassemble'
   | 'outOfService'
+  | 'starting'
   | 'mountDegraded'
   | 'resume'
   | 'replace'
@@ -168,6 +169,9 @@ export function repairKind(status: PoolStatus | null | undefined, members: reado
     // Two disks claim one place, or a disk is not from this array: never started by force,
     // not even degraded (ADR-0032). Unplugging the intruder brings the other offers back.
     if (status.reassemble?.reason === 'roles') return 'outOfService'
+    // A parity pool short of one disk at boot: Debian runs it degraded ~30 s later
+    // (mdadm-last-resort), and its mount and services follow. Nothing to click meanwhile.
+    if (status.startingDegraded) return 'starting'
     if (status.canMountDegraded) return 'mountDegraded'
     return down ? 'outOfService' : null
   }

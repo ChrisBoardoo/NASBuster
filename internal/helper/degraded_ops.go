@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -130,15 +131,23 @@ func (o *Ops) failureState(ctx context.Context, name string, m mountInfo, st *st
 	if !m.Mounted {
 		// Why is it not mounted? A missing disk is the common case on USB.
 		if o.isParityPool(name) {
-			started := o.mdKernel(name) != ""
-			st.CanMountDegraded = !started
-			if !started {
+			if o.mdKernel(name) == "" {
 				// One disk missing at boot: a degraded mount runs the array with
 				// the others. Every disk back but behind (a hub cut): only a
 				// forced assembly does; a degraded mount would fail (ADR-0032).
+				// Disks that disagree on their places: mdadm would pick one of
+				// them by itself, so neither is offered. No member read at all
+				// (none plugged in, or the disks cannot be listed): nothing to
+				// mount, and no way to tell whether they agree. poolMountDegraded
+				// refuses the same cases.
 				o.reassembleState(ctx, name, st)
-				if r := st.Reassemble; r != nil {
-					st.CanMountDegraded = !st.CanReassemble && r.Fresh >= r.Expected-storage.MDTolerance(r.Level, r.Expected)
+				r := st.Reassemble
+				st.CanMountDegraded = r != nil && !st.CanReassemble && r.Reason != storage.ReassembleRoles &&
+					r.Fresh >= r.Expected-storage.MDTolerance(r.Level, r.Expected)
+				if st.CanMountDegraded { // r is not nil
+					if pending, _ := o.lastResortPending(ctx, r.Members); pending {
+						st.CanMountDegraded, st.StartingDegraded = false, true
+					}
 				}
 			}
 			return
@@ -221,69 +230,111 @@ func (o *Ops) checkTimeout(ctx context.Context, d time.Duration, name string, ar
 
 // poolMountDegraded mounts a pool that lacks a disk. Never automatic: a USB
 // disk that comes and goes could otherwise lead to two diverging copies.
-func (o *Ops) poolMountDegraded(ctx context.Context, a PoolConfirmArgs) (map[string]bool, *Error) {
+func (o *Ops) poolMountDegraded(ctx context.Context, a PoolConfirmArgs) (PoolMountResult, *Error) {
+	var none PoolMountResult
 	if !storage.ValidPoolName(a.Name) {
-		return nil, errorf(CodePoolName, "invalid pool name")
+		return none, errorf(CodePoolName, "invalid pool name")
 	}
 	if a.Confirm != a.Name {
-		return nil, errorf(CodeConfirm, "confirmation does not match the pool name")
+		return none, errorf(CodeConfirm, "confirmation does not match the pool name")
 	}
 	mnt := storage.MountPoint(a.Name)
 	if o.mountInfo(ctx, mnt).Mounted {
-		return nil, errorf(CodePoolMounted, "pool %s is already mounted", a.Name)
+		return none, errorf(CodePoolMounted, "pool %s is already mounted", a.Name)
 	}
 	uuid, ok := o.unitUUID(a.Name)
 	if !ok {
-		return nil, errorf(CodePoolNotFound, "no pool named %s", a.Name)
+		return none, errorf(CodePoolNotFound, "no pool named %s", a.Name)
 	}
 	_ = o.check(ctx, "udevadm", "settle", "--timeout=10")
 
 	if o.isParityPool(a.Name) {
 		md := storage.MDDevice(a.Name)
 		if o.mdKernel(a.Name) != "" {
-			return nil, errorf(CodeNothingMissing, "the array is running: the pool can be mounted normally")
+			return none, errorf(CodeNothingMissing, "the array is running: the pool can be mounted normally")
+		}
+		r, _ := o.reassembleCheck(ctx, a.Name)
+		if r == nil {
+			// No member plugged in, or the disks cannot be listed: whether
+			// they agree on their places cannot be told. A check that cannot
+			// answer says no.
+			return none, errorf(CodeDiskNotFound, "no disk of pool %s could be read", a.Name)
+		}
+		if r.Reason == storage.ReassembleRoles {
+			// Two disks claim one place, or one comes from another shape of
+			// array (an old member plugged back): mdadm would choose between
+			// them by itself. Never forced (ADR-0032), before anything is
+			// stopped or assembled: unplug the foreign disk, or tutorial 13.
+			return none, errorf(CodeCannotReassemble, "the disks of pool %s disagree on their places in the array", a.Name).
+				with(map[string]any{"reason": r.Reason})
+		}
+		// Debian runs this array degraded in a moment (mdadm-last-resort):
+		// stopping it now would race with that run, for nothing.
+		switch pending, known := o.lastResortPending(ctx, r.Members); {
+		case pending:
+			return none, errorf(CodePoolStarting, "the system is starting the array of pool %s degraded: wait a moment", a.Name)
+		case !known:
+			return none, errorf(CodeFailed, "cannot tell whether the system is starting the array of pool %s (systemd or /proc/mdstat unreadable)", a.Name)
 		}
 		// At boot, the initramfs may hold the members in an inactive array
 		// named after their superblock: it would keep them from assembling.
-		if r, _ := o.reassembleCheck(ctx, a.Name); r != nil {
-			arrays, err := o.arraysHolding(r.Members)
-			if err != nil {
-				return nil, err
-			}
-			for _, k := range arrays {
-				if err := o.check(ctx, "mdadm", "--stop", "/dev/"+k); err != nil {
-					return nil, err
-				}
+		arrays, err := o.arraysHolding(r.Members)
+		if err != nil {
+			return none, err
+		}
+		for _, k := range arrays {
+			if err := o.check(ctx, "mdadm", "--stop", "/dev/"+k); err != nil {
+				return none, err
 			}
 		}
-		if err := o.checkTimeout(ctx, 2*time.Minute, "mdadm", "--assemble", "--run", md); err != nil {
-			return nil, err
+		// A disk plugged in since the members were read (it comes back under
+		// another name, or brings a second claim on a place): read them again
+		// just before assembling, as the forced reassembly does. A read that
+		// fails now is a refusal too.
+		again, _ := o.reassembleCheck(ctx, a.Name)
+		if again == nil || again.Reason == storage.ReassembleRoles || !slices.Equal(again.Members, r.Members) {
+			return none, errorf(CodeCannotReassemble, "the disks of pool %s changed before the assembly", a.Name).
+				with(map[string]any{"reason": "changed"})
+		}
+		if err := o.checkTimeout(ctx, poolStepTimeout, "mdadm", "--assemble", "--run", md); err != nil {
+			return none, err
 		}
 		x := &poolBuild{o: o, ctx: ctx, name: a.Name}
 		if !x.waitFor(md) {
-			return nil, errorf(CodeFailed, "array %s did not appear", md)
+			return none, errorf(CodeFailed, "array %s did not appear", md)
 		}
 		_ = o.check(ctx, "udevadm", "settle")
-		if err := o.checkTimeout(ctx, 2*time.Minute, "systemctl", "start", storage.MountUnitName(a.Name)); err != nil {
-			return nil, err
+		if err := o.checkTimeout(ctx, poolStepTimeout, "systemctl", "start", storage.MountUnitName(a.Name)); err != nil {
+			return none, err
 		}
 	} else {
 		show, ok := o.btrfsShow(ctx, uuid)
 		if !ok {
-			return nil, errorf(CodeDiskNotFound, "no disk of pool %s is present", a.Name)
+			return none, errorf(CodeDiskNotFound, "no disk of pool %s is present", a.Name)
 		}
 		if show.MissingCount() == 0 {
-			return nil, errorf(CodeNothingMissing, "every disk is present: the pool can be mounted normally")
+			return none, errorf(CodeNothingMissing, "every disk is present: the pool can be mounted normally")
 		}
-		if err := o.checkTimeout(ctx, 2*time.Minute, "mount", "-t", "btrfs", "-o", "noatime,compress=zstd:1,degraded",
+		if err := o.checkTimeout(ctx, poolStepTimeout, "mount", "-t", "btrfs", "-o", "noatime,compress=zstd:1,degraded",
 			"/dev/disk/by-uuid/"+uuid, mnt); err != nil {
-			return nil, err
+			return none, err
 		}
 	}
 	if m := o.mountInfo(ctx, mnt); !m.Mounted || m.UUID != uuid {
-		return nil, errorf(CodeFailed, "pool not mounted as expected")
+		return none, errorf(CodeFailed, "pool not mounted as expected")
 	}
-	return map[string]bool{"mounted": true}, nil
+	// What requires the pool (Docker, when its data is on it) failed at boot
+	// with its mount, and mounting does not start it. The pool stays mounted
+	// whatever becomes of them: the answer names those that do not run.
+	return PoolMountResult{Mounted: true, Stopped: o.startBootDependents(ctx, a.Name)}, nil
+}
+
+// poolMounted tells whether the pool's own filesystem is mounted on its mount
+// point: read from the kernel, whatever systemd answered to a start.
+func (o *Ops) poolMounted(ctx context.Context, name string) bool {
+	uuid, ok := o.unitUUID(name)
+	m := o.mountInfo(ctx, storage.MountPoint(name))
+	return ok && m.Mounted && m.UUID == uuid
 }
 
 // poolReplace puts a blank disk in place of a missing, faulty or failing one.
@@ -497,6 +548,42 @@ func (o *Ops) mdKernel(name string) string {
 		}
 	}
 	return ""
+}
+
+// lastResortPending reports whether Debian's mdadm-last-resort@<md>.timer
+// waits to run, or is running, an inactive array that holds these members.
+// udev arms it at boot when a member is missing, and it runs the array
+// degraded 30 s later (seen on the Pi 5 and in the lab: active, then waiting,
+// then running; tools/lab/probe-lastresort.sh). Fired (elapsed) or stopped:
+// not pending. known is false when it cannot tell (/proc/mdstat or systemd
+// unreadable): the status then keeps the button, and the mount refuses.
+func (o *Ops) lastResortPending(ctx context.Context, members []string) (pending, known bool) {
+	arrays, err := o.arraysHolding(members)
+	if err != nil {
+		return false, false
+	}
+	known = true
+	for _, kernel := range arrays {
+		res, rerr := o.Run.Run(ctx, "systemctl", "show", "mdadm-last-resort@"+kernel+".timer", "-p", "ActiveState,SubState")
+		if rerr != nil || res.ExitCode != 0 {
+			known = false
+			continue
+		}
+		props := map[string]string{}
+		for _, line := range strings.Split(string(res.Stdout), "\n") {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				props[key] = value
+			}
+		}
+		if props["ActiveState"] == "" || props["SubState"] == "" {
+			known = false // systemd answers every unit, a never-loaded one too
+			continue
+		}
+		if props["ActiveState"] == "active" && (props["SubState"] == "waiting" || props["SubState"] == "running") {
+			return true, true
+		}
+	}
+	return false, known
 }
 
 // mdDevice is the device to give mdadm for a pool's running array:

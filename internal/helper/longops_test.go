@@ -30,7 +30,7 @@ func fakeUnits(run *sysexec.Fake, state string, journal ...string) {
 		if state == "failed" {
 			result = "exit-code"
 		}
-		return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + state + "\nResult=" + result + "\nExecMainStatus=1\n")}, nil
+		return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + state + "\nResult=" + result + "\nExecMainStatus=1\nInvocationID=8d707a6c7227473a978accc78290c37b\n")}, nil
 	})
 	run.Handle("journalctl", func([]string) (sysexec.Result, error) {
 		return sysexec.Result{Stdout: []byte(strings.Join(journal, "\n") + "\n")}, nil

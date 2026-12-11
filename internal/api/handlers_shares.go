@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/crosswax/nasbuster/internal/helper"
+	"github.com/crosswax/nasbuster/internal/scheduler"
 	"github.com/crosswax/nasbuster/internal/shares"
 	"github.com/crosswax/nasbuster/internal/store"
 )
@@ -314,17 +315,12 @@ func (s *Server) applyOrFail(w http.ResponseWriter, r *http.Request, admin store
 	return true
 }
 
+// applySMB pushes the shares to Samba. The shares the helper left out (pool
+// not mounted, R26) go to the activity log and raise an alert; the scheduler
+// brings them back once their pool is mounted.
 func (s *Server) applySMB(ctx context.Context, all []store.Share) error {
-	desired := make([]shares.Share, 0, len(all))
-	for _, sh := range all {
-		access := make([]shares.Access, 0, len(sh.Access))
-		for _, a := range sh.Access {
-			access = append(access, shares.Access{User: a.User, Mode: a.Mode})
-		}
-		desired = append(desired, shares.Share{Name: sh.Name, Pool: sh.Pool, Access: access,
-			TimeMachine: sh.TimeMachine, TimeMachineMaxGiB: sh.TimeMachineMaxGiB, Recycle: sh.Recycle, RecycleDays: sh.RecycleDays})
-	}
-	return s.d.Helper.Call(ctx, helper.OpSMBApply, helper.SMBApplyArgs{Shares: desired}, nil)
+	_, err := scheduler.ApplyShares(ctx, s.d.Store, s.d.Helper, all)
+	return err
 }
 
 // ReconcileShares pushes the recorded shares to Samba (desired state, ADR-0005).

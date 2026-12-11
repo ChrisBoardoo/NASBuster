@@ -74,6 +74,10 @@ type State struct {
 	LastInitramfs   int64                  `json:"lastInitramfs"`
 	InitramfsPools  string                 `json:"initramfsPools"` // pool names at the last check
 	InitramfsWatch  bool                   `json:"initramfsWatch"` // a rebuild was under way: check every minute
+	// PoolMounts: what was mounted on each pool's mount point at the last
+	// alert evaluation ("" for nothing): a change brings back the shares
+	// Samba left out (R26).
+	PoolMounts map[string]string `json:"poolMounts"`
 }
 
 // Scheduler runs the tasks.
@@ -94,6 +98,9 @@ type Scheduler struct {
 	// Boot gives the current boot id: a parity repair does not survive a
 	// reboot (nil: unknown, every pass counts as the same boot).
 	Boot func() (id string, uptime time.Duration, ok bool)
+
+	// updatesRead: apt was read since this daemon started (ADR-0041).
+	updatesRead bool
 }
 
 func (s *Scheduler) bootID() string {
@@ -273,6 +280,7 @@ func (s *Scheduler) Tick(ctx context.Context) Report {
 	}
 
 	s.initramfs(ctx, &state, now, &r)
+	s.updates(ctx, now)
 
 	if err := s.Store.SetSetting(ctx, StateKey, state); err != nil {
 		s.logger().Error("scheduler: save state", "err", err)

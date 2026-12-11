@@ -64,6 +64,7 @@ func New() *System {
 	// after mdadm.conf changes (ADR-0033).
 	_ = s.Files.WriteFile(initramfsTool, nil, 0o755)
 	s.sim = newPoolSim(s)
+	s.Files.hidden = s.sim.hidden
 	s.shares = newShareSim(s)
 
 	s.lsblk = parseLsblkTree(mustRead("data/lsblk.json"))
@@ -183,7 +184,9 @@ func (f *FS) snapshot() fstest.MapFS {
 	file("etc/timezone", tz+"\n")
 	link("etc/localtime", "/usr/share/zoneinfo/"+tz)
 
+	f.sys.lastResort() // Debian's timers that came due since the last look
 	f.sys.sim.addFiles(file, link)
+	f.sys.apps.addFiles(file)
 	return m
 }
 

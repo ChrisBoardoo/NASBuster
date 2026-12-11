@@ -17,6 +17,9 @@ echo "== Install $(basename "$deb") on a fresh Debian 13"
 [ "$(cat /proc/1/comm)" = "systemd" ] && pass "systemd is PID 1 (like a real Pi)" || fail "systemd is PID 1 (like a real Pi)"
 # Docker-exported images forbid service starts (policy-rc.d); real systems do not.
 rm -f /usr/sbin/policy-rc.d
+# They also tell dpkg to leave out /usr/share/doc (all but copyright), where
+# the package puts its release notes; a real Raspberry Pi OS has no such rule.
+rm -f /etc/dpkg/dpkg.cfg.d/docker
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl >/dev/null
@@ -40,6 +43,7 @@ check "NSS without winbind" "! grep -qE '^(passwd|group):.*winbind' /etc/nsswitc
 # The APT repository key, byte for byte against the checkout (gpg is not on a minimal Debian 13).
 check "APT repository key installed (ADR-0023)" "cmp -s /usr/share/keyrings/nasbuster-archive-keyring.asc /mnt/h/Work/repos/NASBuster/packaging/apt/nasbuster-archive-keyring.asc"
 # The installer shows the certificate's fingerprint (ADR-0019).
+check "release notes installed, the ones of the repository (ADR-0041)" "cmp -s /usr/share/doc/nasbuster/NEWS /mnt/h/Work/repos/NASBuster/packaging/NEWS"
 check "certificate fingerprint printable" "/usr/bin/nasbusterd -print-tls-fingerprint | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$'"
 # With User=root, NoNewPrivileges= and a system-call filter, systemd 257 drops
 # CAP_SETUID: apt-get could not switch to _apt, and Docker could not be removed.

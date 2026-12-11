@@ -4,6 +4,7 @@ package demo
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,9 @@ const (
 	simBalanceTime  = 30 * time.Second
 	simRecoveryTime = 60 * time.Second
 	simRepairTime   = 45 * time.Second
+	// simLastResortDelay: Debian's mdadm-last-resort@.timer (OnActiveSec=30);
+	// 30 s on the Pi 5, 35 s in the lab (tools/lab/probe-lastresort.sh).
+	simLastResortDelay = 30 * time.Second
 )
 
 // simRepairCheckpoint is where md/sync_min stays when a member drops during a
@@ -44,9 +48,25 @@ type simRecovery struct {
 }
 
 // Fault simulates a hardware event on a disk, named by its /dev/disk/by-id
-// basename: "unplug", "replug", "errors" (I/O errors on a pool member),
+// basename: "unplug", "unplugoff" (pulled out while the Pi was off: what the
+// boot that follows finds), "replug", "errors" (I/O errors on a pool member),
 // "foreign", "usbkey", or "residual" (an old file system behind a removed table).
+// Three name no disk: "slowdocker" (Docker's next start outlasts the helper's
+// wait), "faildocker" (its next start job fails) and "stopdocker" (Docker
+// stops, its pool still mounted); they are refused without Docker. Five
+// more are about updates (ADR-0041): "newupdate", "cutupdate", "failcheck",
+// "lockupdate", "removeupdate".
 func (s *System) Fault(kind, id string) error {
+	switch kind {
+	case "slowdocker", "faildocker", "stopdocker":
+		if !s.apps.engineFault(kind) {
+			return errors.New("demo: Docker is not installed")
+		}
+		return nil
+	}
+	if s.updateFault(kind) {
+		return nil
+	}
 	link := "/dev/disk/by-id/" + id
 	s.mu.Lock()
 	k, ok := s.byID[link]
@@ -54,13 +74,44 @@ func (s *System) Fault(kind, id string) error {
 	if !ok {
 		return fmt.Errorf("demo: no disk %s", id)
 	}
+	down, up, err := s.diskFault(kind, link, k)
+	// Outside the pools' lock: the applications' simulation takes it too.
+	s.apps.poolsChanged(down, up)
+	return err
+}
+
+// diskFault applies a disk event, and names the mirrors it took down or
+// brought back ("as after the reboot that follows").
+func (s *System) diskFault(kind, link, k string) (down, up []string, err error) {
 	p := s.sim
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch kind {
-	case "unplug":
+	case "unplug", "unplugoff":
 		p.unplugged[k] = true
 		s.setDevice(link, false)
+		if kind == "unplugoff" {
+			// A running array lost the disk with the Pi on: the others noted it,
+			// and the next boot runs it degraded at once. Pulled while the Pi
+			// is off, the boot finds members that expect it: udev leaves the
+			// array inactive, and Debian's mdadm-last-resort timer runs it
+			// degraded 30 s later (the Pi 5, 2026-12-09). Its mount and the
+			// services that need it wait for it meanwhile.
+			for md, a := range p.arrays {
+				if !contains(a.members, k) || a.stopped {
+					continue
+				}
+				a.stopped, a.inactive, a.lastResort = true, true, p.sys.Clock()
+				a.repair, a.repairFrom, a.syncMin, a.syncMax = time.Time{}, 0, 0, 0
+				p.sys.Files.Remove(md)
+				for _, pool := range p.pools {
+					if pool.md == md && pool.mounted {
+						pool.mounted, pool.degraded = false, false
+						down = append(down, pool.name)
+					}
+				}
+			}
+		}
 		for _, a := range p.arrays {
 			if contains(a.members, k) && !a.repair.IsZero() {
 				// md stops a repair when a member drops, and keeps its last
@@ -76,12 +127,28 @@ func (s *System) Fault(kind, id string) error {
 				// What the user meets after the reboot that follows: the
 				// mount unit fails, the pool waits for a decision.
 				pool.mounted, pool.degraded = false, false
+				down = append(down, pool.name)
 			}
 		}
 	case "replug":
 		delete(p.unplugged, k)
 		s.setDevice(link, true)
 		for _, pool := range p.pools {
+			if a := p.arrays[pool.md]; a != nil && contains(a.members, k) && a.inactive {
+				// udev's mdadm --incremental adds it to the array the boot left
+				// inactive; with every member there, it runs at once, complete,
+				// and Debian's timer stops with it (it conflicts with the md
+				// device). Otherwise the array keeps waiting.
+				if p.active(a) == a.expected {
+					a.stopped, a.inactive, a.lastResort = false, false, time.Time{}
+					p.sys.Files.WriteFile(pool.md, nil, 0)
+					if !pool.mounted {
+						pool.mounted, pool.degraded = true, false
+						up = append(up, pool.name)
+					}
+				}
+				continue
+			}
 			if a := p.arrays[pool.md]; a != nil && contains(a.members, k) {
 				// udev's mdadm --incremental does not put it back into the
 				// running array: the page offers "Take the disk back" (ADR-0030).
@@ -97,6 +164,7 @@ func (s *System) Fault(kind, id string) error {
 			switch {
 			case !pool.mounted && p.complete(pool):
 				pool.mounted = true
+				up = append(up, pool.name)
 			case pool.mounted && pool.degraded:
 				// Mounted without it: Btrfs does not reopen it (ADR-0027),
 				// the page offers "Take the disk back".
@@ -136,9 +204,43 @@ func (s *System) Fault(kind, id string) error {
 			}
 		}
 	default:
-		return fmt.Errorf("demo: unknown fault %q", kind)
+		return nil, nil, fmt.Errorf("demo: unknown fault %q", kind)
 	}
-	return nil
+	return down, up, nil
+}
+
+// lastResort runs what Debian's mdadm-last-resort timers do once due: `mdadm
+// --run` on the inactive array, which starts degraded when enough members are
+// there (and stays inactive otherwise); the pool's mount unit, waiting for its
+// device, then mounts it, and the services that need it start. Called before
+// the demo answers a tool or a file: the timer fires between two looks.
+func (s *System) lastResort() {
+	p := s.sim
+	p.mu.Lock()
+	var up []string
+	now := p.sys.Clock()
+	for md, a := range p.arrays {
+		if !a.inactive || a.lastResort.IsZero() || now.Sub(a.lastResort) < simLastResortDelay {
+			continue
+		}
+		a.lastResort = time.Time{}
+		if p.arrayBroken(a) {
+			continue // "not enough to start the array": it stays inactive
+		}
+		a.stopped, a.inactive = false, false
+		p.sys.Files.WriteFile(md, nil, 0)
+		for _, pool := range p.pools {
+			if pool.md == md && !pool.mounted {
+				pool.mounted, pool.degraded, pool.unused = true, false, nil
+				up = append(up, pool.name)
+			}
+		}
+	}
+	p.mu.Unlock()
+	// Outside the pools' lock: the applications' simulation takes it too.
+	if len(up) > 0 {
+		s.apps.poolsChanged(nil, up)
+	}
 }
 
 func (s *System) setDevice(link string, present bool) {

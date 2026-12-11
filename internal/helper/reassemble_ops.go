@@ -4,10 +4,11 @@ package helper
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"slices"
 	"strings"
-	"time"
+	"syscall"
 
 	"github.com/crosswax/nasbuster/internal/shares"
 	"github.com/crosswax/nasbuster/internal/storage"
@@ -174,30 +175,33 @@ func (o *Ops) poolReassemble(ctx context.Context, a PoolReassembleArgs) (PoolRea
 			o.try(ctx, "smbcontrol", "smbd", "close-share", s)
 		}
 		dependents = o.activeDependents(ctx, unit)
-		if err := o.checkTimeout(ctx, 2*time.Minute, "systemctl", "stop", unit); err != nil || o.mountInfo(ctx, mnt).Mounted {
-			o.startUnits(ctx, dependents)
+		if err := o.checkTimeout(ctx, poolStepTimeout, "systemctl", "stop", unit); err != nil || o.mountInfo(ctx, mnt).Mounted {
+			// Refused: systemd stopped the dependents before trying the
+			// unmount. Started again; the refusal names those that stay down.
+			down := o.startAgain(ctx, a.Name, dependents)
 			if holders := slices.Concat(o.fileHolders(mnt), o.mountHolders(mnt)); len(holders) > 0 {
-				return none, errorf(CodePoolInUse, "pool %s is still used by %s", a.Name, strings.Join(holders, ", ")).
-					with(map[string]any{"holders": holders})
+				return none, stillStopped(errorf(CodePoolInUse, "pool %s is still used by %s", a.Name, strings.Join(holders, ", ")).
+					with(map[string]any{"holders": holders}), down)
 			}
 			if err == nil {
 				err = errorf(CodeFailed, "pool %s is still mounted", a.Name)
 			}
-			return none, err
+			return none, stillStopped(err, down)
 		}
+	} else {
+		// Not mounted to begin with (after a boot, or after a first try that
+		// failed once the pool was unmounted): no running service to remember.
+		// Those a boot would have started with the pool are started with it.
+		dependents = o.bootDependents(ctx, unit)
 	}
-	// From here on, a failure leaves the pool unmounted: the services the
-	// unmount stopped stay stopped (started now, they would write to the SD
-	// card), and the answer names them.
+	// From here on, a failure leaves the pool unmounted: the services that
+	// need it stay stopped (started now, they would write to the SD card),
+	// and the answer names them.
 	fail := func(err *Error) (PoolReassembleResult, *Error) {
 		if len(dependents) > 0 {
 			o.logger().Warn("reassemble failed: services left stopped", "pool", a.Name, "services", dependents)
-			if err.Params == nil {
-				err.Params = map[string]any{}
-			}
-			err.Params["stopped"] = dependents
 		}
-		return none, err
+		return none, stillStopped(err, dependents)
 	}
 	// 2. Stop the arrays that hold a member (broken, or inactive after a reboot).
 	arrays, err := o.arraysHolding(members)
@@ -222,7 +226,7 @@ func (o *Ops) poolReassemble(ctx context.Context, a PoolReassembleArgs) (PoolRea
 	for _, m := range members {
 		args = append(args, "/dev/"+m)
 	}
-	if err := o.checkTimeout(ctx, 2*time.Minute, "mdadm", args...); err != nil {
+	if err := o.checkTimeout(ctx, poolStepTimeout, "mdadm", args...); err != nil {
 		return fail(err)
 	}
 	x := &poolBuild{o: o, ctx: ctx, name: a.Name}
@@ -236,11 +240,16 @@ func (o *Ops) poolReassemble(ctx context.Context, a PoolReassembleArgs) (PoolRea
 	// members behind by different counts): the others catch up from the bitmap.
 	out.ReAdded, out.LeftOut = o.takeBackLeftOut(ctx, a.Name, want, members, roles)
 
-	// 5. Mount, and start again what the unmount stopped.
-	if err := o.checkTimeout(ctx, 2*time.Minute, "systemctl", "start", unit); err != nil {
+	// 5. Mount, and start again what the unmount stopped: once the kernel
+	// shows the pool mounted, not on systemd's word alone. The pool is back
+	// whatever becomes of its services: the answer names those that do not run.
+	if err := o.checkTimeout(ctx, poolStepTimeout, "systemctl", "start", unit); err != nil {
 		return fail(err)
 	}
-	o.startUnits(ctx, dependents)
+	if !o.poolMounted(ctx, a.Name) {
+		return fail(errorf(CodeFailed, "pool %s is not mounted as expected", a.Name))
+	}
+	out.Stopped = o.startUnits(ctx, dependents)
 	out.Mounted = true
 	return out, nil
 }
@@ -305,6 +314,11 @@ func (o *Ops) poolRepairParity(ctx context.Context, a PoolArgs) (map[string]bool
 	// resumes its checks that way), and stops it at sync_max.
 	for _, w := range []struct{ attr, value string }{{"sync_min", "0"}, {"sync_max", "max"}} {
 		if err := o.WriteSysfs("/sys/block/"+kernel+"/md/"+w.attr, []byte(w.value)); err != nil {
+			// The kernel refuses to move the window while md works: a check
+			// (Debian's monthly mdcheck) that started since the state was read.
+			if errors.Is(err, syscall.EBUSY) {
+				return nil, errorf(CodePoolBusy, "the array of pool %s is busy", a.Name)
+			}
 			return nil, errorf(CodeFailed, "set %s of pool %s: %v", w.attr, a.Name, err)
 		}
 	}

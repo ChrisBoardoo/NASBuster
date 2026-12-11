@@ -48,6 +48,11 @@ jobs:
       - name: Web UI (embedded in the binary)
         run: make web
 
+      # The interface shows these notes before an update (packaging/NEWS,
+      # shipped in the package): a release without its section has none.
+      - name: Release notes of this version are in the package
+        run: grep -qxF "## ${TAG#v}" packaging/NEWS
+
       - name: Packages (arm64, amd64)
         run: make package-arm64 package-amd64 VERSION="$TAG" DEB_VERSION="${TAG#v}"
 

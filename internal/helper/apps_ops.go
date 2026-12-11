@@ -5,6 +5,7 @@ package helper
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,17 +94,41 @@ func (o *Ops) engineConfigRefresh(ctx context.Context) (EngineRefreshResult, *Er
 	return out, nil
 }
 
-// job reads a transient unit's state and the end of its journal.
+// job reads a transient unit's state and the end of its journal. A unit
+// systemd cannot describe reads as "none": for what is only shown. What
+// decides something asks jobRead.
 func (o *Ops) job(ctx context.Context, job string, logLines int) apps.Job {
-	unit := apps.JobUnit(job)
-	res, err := o.Run.Run(ctx, "systemctl", "show", unit, "-p", "LoadState,ActiveState,Result,ExecMainStatus")
+	j, err := o.jobRead(ctx, job, logLines)
 	if err != nil {
 		return apps.Job{State: "none", Log: []string{}}
 	}
+	return j
+}
+
+// jobRead is job, with an error when systemd could not say. The journal is
+// read for this run of the unit only: `journalctl -u` also gives the lines of
+// the earlier runs under the same name, and a cause read there (a signature
+// refused yesterday) would be given for today's failure.
+func (o *Ops) jobRead(ctx context.Context, job string, logLines int) (apps.Job, *Error) {
+	res, err := o.Run.Run(ctx, "systemctl", "show", apps.JobUnit(job), "-p", apps.JobProperties)
+	if err != nil {
+		return apps.Job{}, errorf(CodeFailed, "systemctl show: %v", err)
+	}
+	if res.ExitCode != 0 {
+		return apps.Job{}, errorf(CodeFailed, "systemctl show exited with %d: %s", res.ExitCode, firstLine(res.Stderr))
+	}
 	j := apps.ParseJob(string(res.Stdout))
-	if j.State != "none" && logLines > 0 {
-		if lr, err := o.Run.Run(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(logLines), "--no-pager", "-o", "cat"); err == nil {
+	if j.State != "none" && logLines > 0 && j.Invocation != "" {
+		// The unit's own output, and what systemd says of this run.
+		if lr, err := o.Run.Run(ctx, "journalctl", "_SYSTEMD_INVOCATION_ID="+j.Invocation, "+", "INVOCATION_ID="+j.Invocation,
+			"-n", strconv.Itoa(logLines), "--no-pager", "-o", "cat"); err == nil {
 			for _, line := range strings.Split(strings.TrimRight(string(lr.Stdout), "\n"), "\n") {
+				// What a terminal would show last: dpkg writes its progress
+				// over itself with carriage returns, about 1 kB in one line.
+				line = strings.TrimRight(line, "\r")
+				if i := strings.LastIndexByte(line, '\r'); i >= 0 {
+					line = line[i+1:]
+				}
 				if len(line) > 300 {
 					line = line[:300] + "…"
 				}
@@ -113,20 +138,14 @@ func (o *Ops) job(ctx context.Context, job string, logLines int) apps.Job {
 			}
 		}
 	}
-	return j
+	return j, nil
 }
 
 // jobState is the state of a job's unit, or an error when systemctl could not
 // say: unlike job, which reads a failed probe as "none".
 func (o *Ops) jobState(ctx context.Context, job string) (string, *Error) {
-	res, err := o.Run.Run(ctx, "systemctl", "show", apps.JobUnit(job), "-p", "LoadState,ActiveState,Result,ExecMainStatus")
-	if err != nil {
-		return "", errorf(CodeFailed, "systemctl show: %v", err)
-	}
-	if res.ExitCode != 0 {
-		return "", errorf(CodeFailed, "systemctl show exited with %d: %s", res.ExitCode, firstLine(res.Stderr))
-	}
-	return apps.ParseJob(string(res.Stdout)).State, nil
+	j, err := o.jobRead(ctx, job, 0)
+	return j.State, err
 }
 
 // forgetUnit stops and forgets the previous run of a transient unit. A first
@@ -157,6 +176,16 @@ func (o *Ops) startJobDesc(ctx context.Context, job, desc string, cmd []string) 
 // there either (verified with systemd 257). pre and post ARE parsed by
 // systemd: fixed strings only.
 func (o *Ops) startUnit(ctx context.Context, job, desc, workDir string, env, pre, post, cmd []string) *Error {
+	if job != apps.UpdateJob && cutByUpdate(job) {
+		// Held until the unit is started: an update then sees it and waits.
+		if err := o.updateMu.lock(ctx); err != nil {
+			return err
+		}
+		defer o.updateMu.unlock()
+		if err := o.refuseDuringUpdate(ctx); err != nil {
+			return err
+		}
+	}
 	if o.job(ctx, job, 0).State == "running" {
 		return errorf(CodeJobRunning, "%s is already running", job)
 	}
@@ -225,6 +254,76 @@ func (o *Ops) engineInstall(ctx context.Context, a EngineInstallArgs) (map[strin
 		return nil, err
 	}
 	return map[string]bool{"started": true}, nil
+}
+
+// dockerService is Docker's unit. The helper's drop-in makes it require the
+// mount of the pool that holds its data.
+const dockerService = "docker.service"
+
+// engineTied tells whether systemd stops Docker with the pool of its data:
+// docker.service requires the pool's mount point (the drop-in written at the
+// installation) or one of the pool's folders (an admin's own setting: systemd
+// then requires the same mount unit). It reads what systemd applies, not what
+// a file says (tools/lab/probe-services.sh, sections 8 and 10: the paths on
+// one line, as written; nothing for a unit without the requirement, for one
+// systemd does not know, or for a path that is not normalized). A path that
+// only begins like the mount point (/srv/cwnsb/tank2) ties nothing. No
+// answer is no.
+func (o *Ops) engineTied(ctx context.Context, pool string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	r, err := o.Run.Run(ctx, "systemctl", "show", dockerService, "-p", "RequiresMountsFor", "--value")
+	if err != nil || r.ExitCode != 0 {
+		return false
+	}
+	mnt := storage.MountPoint(pool)
+	return slices.ContainsFunc(strings.Fields(string(r.Stdout)), func(p string) bool {
+		return path.Clean(p) == p && (p == mnt || strings.HasPrefix(p, mnt+"/"))
+	})
+}
+
+// engineStart starts a Docker that is installed and does not run. After a
+// repair that brought its pool back, nothing else does: a mirror mounted in
+// degraded mode does not even come back by itself at the next boot. Docker is
+// started only where the helper can tell it will not write to the SD card:
+// its data on a pool NasBuster set, that pool read mounted in the kernel,
+// under the pool's lock (a repair may be unmounting it), and docker.service
+// still tied to that mount, so that it stops with it. The answer is what
+// systemd says afterwards: a slow start goes on after the helper's wait.
+func (o *Ops) engineStart(ctx context.Context) (EngineStartResult, *Error) {
+	var none EngineStartResult
+	st := o.engineStatus(ctx)
+	if !st.Installed {
+		return none, errorf(CodeEngineMissing, "Docker is not installed")
+	}
+	if st.Pool == "" {
+		return none, errorf(CodeEngineNoPool, "Docker's data is not on a pool set by NasBuster: it is not started from here")
+	}
+	res, err := o.exclusive(ctx, st.Pool, func() (any, *Error) {
+		if !o.poolMounted(ctx, st.Pool) {
+			return nil, errorf(CodePoolNotMounted, "pool %s, which holds Docker's data, is not mounted", st.Pool).with(map[string]any{"pool": st.Pool})
+		}
+		if !o.engineTied(ctx, st.Pool) {
+			return nil, errorf(CodeEngineUntied, "docker.service does not require the mount of pool %s any more: it is not started from here", st.Pool).with(map[string]any{"pool": st.Pool})
+		}
+		out := EngineStartResult{Pool: st.Pool}
+		if out.State, out.Active = o.unitState(ctx, dockerService); out.Active {
+			return out, nil // nothing to start
+		}
+		if err := o.checkTimeout(ctx, serviceStartTimeout, "systemctl", "start", dockerService); err != nil {
+			o.logger().Warn("Docker's start did not end well", "err", err.Message)
+		}
+		if out.State, out.Active = o.unitState(ctx, dockerService); !out.Active && out.State != "activating" {
+			// The limit on starts is Debian's guard against a restart loop: it
+			// is not lifted here (reset-failed), only told.
+			out.Result = o.unitResult(ctx, dockerService)
+		}
+		return out, nil
+	})
+	if err != nil {
+		return none, err
+	}
+	return res.(EngineStartResult), nil
 }
 
 func (o *Ops) requireEngine(ctx context.Context) *Error {
@@ -608,6 +707,14 @@ func (o *Ops) engineRemove(ctx context.Context, a EngineRemoveArgs) (map[string]
 // jobTimeout: a copy, a scrub or a disk replacement may take hours; a stuck
 // download must not block the next deployment forever.
 func jobTimeout(job string) string {
+	switch job {
+	case apps.UpdateJob:
+		// Long enough for a whole system on a slow card: stopping dpkg in
+		// the middle is what leaves packages half installed.
+		return "3h"
+	case apps.UpdateRefreshJob, apps.UpdateNotesJob:
+		return "10min" // apt has its own network timeouts
+	}
 	kind, _, _ := strings.Cut(job, "-")
 	switch kind {
 	case "import", apps.ScrubJob, apps.BalanceJob, apps.ReplaceJob, apps.ResyncJob:

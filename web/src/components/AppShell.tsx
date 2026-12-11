@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Authenticated shell: top bar (wordmark, language, theme, alerts, settings, logout), the nav on
+// Authenticated shell: top bar (wordmark, language, theme, alerts, settings with its update mark, logout), the nav on
 // its own row (seven sections don't fit beside the controls in the 1200px column), + footer.
 import { LogOut, Settings } from 'lucide-react'
 import { m } from 'motion/react'
-import type { ReactNode } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'wouter'
 import { cn } from '../lib/cn'
+import {
+  UPDATE_BADGE_POLL_MS,
+  UPDATE_WATCH_POLL_MS,
+  needsUpdateAttention,
+  replacedNasBuster,
+  scheduleReload,
+} from '../lib/updates'
 import { AboutDialog } from './AboutDialog'
 import { AlertBell } from './AlertBell'
 import { useReveal } from '../lib/motion'
 import { useReadySession } from '../session/SessionContext'
+import { useUpdates } from '../session/UpdatesContext'
 import { Icon } from './Icon'
 import { LanguageToggle, ThemeToggle } from './Toggles'
 import { Container } from './Typography'
@@ -29,6 +37,58 @@ const NAV = [
 
 function isActive(location: string, href: string): boolean {
   return href === '/' ? location === '/' : location === href || location.startsWith(`${href}/`)
+}
+
+/**
+ * The gear. A square mark and other words when a new NasBuster is out or an installation was
+ * cut (ADR-0041): it then leads straight to Settings → Updates. Never color alone.
+ *
+ * It is on every page, so it also follows an update to its end: when NasBuster replaced itself,
+ * the page is loaded anew wherever the user went meanwhile (the other pages' files are named
+ * after the old version, and the new daemon no longer serves them).
+ */
+function SettingsLink() {
+  const { t } = useTranslation()
+  const [location] = useLocation()
+  const [watching, setWatching] = useState(false)
+  // Shared with Settings → Updates: one request for both, as often as the busier asks (R38).
+  const poll = useUpdates(watching ? UPDATE_WATCH_POLL_MS : UPDATE_BADGE_POLL_MS)
+  const pending = poll.data?.pending ?? null
+  const last = poll.data?.last ?? null
+  useEffect(() => setWatching(pending !== null), [pending])
+  const sawPending = useRef(false)
+  useEffect(() => {
+    if (pending) {
+      sawPending.current = true
+      return
+    }
+    if (!sawPending.current || !last) return
+    sawPending.current = false
+    if (replacedNasBuster(last)) scheduleReload()
+  }, [pending, last])
+  const active = isActive(location, '/settings')
+  const marked = needsUpdateAttention(poll.data)
+  const label = !marked ? t('nav.settings') : poll.data?.interrupted ? t('updates.badgeInterrupted') : t('updates.badge')
+
+  return (
+    <Link
+      href={marked ? '/settings#updates' : '/settings'}
+      aria-label={label}
+      title={label}
+      aria-current={active ? 'page' : undefined}
+      // Already on Settings: the page does not load again, so the link scrolls there itself.
+      onClick={() => {
+        if (marked && active) document.getElementById('updates')?.scrollIntoView({ block: 'start' })
+      }}
+      className={cn(
+        'relative inline-flex min-h-11 min-w-11 items-center justify-center transition-colors duration-150 ease-crisp',
+        active ? 'text-accent' : 'text-muted-foreground hover:text-foreground',
+      )}
+    >
+      <Icon icon={Settings} size={20} />
+      {marked && <span aria-hidden="true" className="absolute top-1.5 right-1 h-2 w-2 bg-status-warn" />}
+    </Link>
+  )
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -98,18 +158,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <LanguageToggle />
             <ThemeToggle />
             <AlertBell />
-            <Link
-              href="/settings"
-              aria-label={t('nav.settings')}
-              title={t('nav.settings')}
-              aria-current={isActive(location, '/settings') ? 'page' : undefined}
-              className={cn(
-                'inline-flex min-h-11 min-w-11 items-center justify-center transition-colors duration-150 ease-crisp',
-                isActive(location, '/settings') ? 'text-accent' : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <Icon icon={Settings} size={20} />
-            </Link>
+            <SettingsLink />
             <button
               type="button"
               onClick={() => void logout()}

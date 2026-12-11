@@ -64,6 +64,10 @@ func Evaluate(pools []PoolInput, checks []system.Check, smart []SmartInput) []Co
 			if p.Status.CanReassemble {
 				// After a reboot: every disk back, the array waits (ADR-0032).
 				add("pool.reassemble:"+p.Name, Crit, "pool.reassemble", params)
+			} else if p.Status.StartingDegraded {
+				// Debian runs it degraded in a moment (mdadm-last-resort): the
+				// alert it will raise once running, so nothing flips meanwhile.
+				add("pool.degraded:"+p.Name, Crit, "pool.degraded", params)
 			} else if p.Status.CanMountDegraded {
 				add("pool.missing_disk:"+p.Name, Crit, "pool.missing_disk", params)
 			} else if r := p.Status.Reassemble; r != nil && r.Reason == storage.ReassembleMissingDisks {
@@ -275,6 +279,8 @@ var catalog = map[string]map[string]string{
 		"auth.password_reset":          "The NAS admin password was reset from {ip}. If it was not you, change it and check the machine account",
 		"pool.space":                   "Pool {pool} is over {threshold} % full: {free} left",
 		"system.space":                 "The NAS system disk (SD card) is over {threshold} % full: {free} left",
+		"share.withheld":               "Share {share} is not served: pool {pool} is not mounted in its place",
+		"update.available":             "NasBuster {version} is available (installed: {installed}): Settings, Updates",
 	},
 	"fr": {
 		"pool.unmounted":               "Le pool {pool} n'est pas monté",
@@ -297,6 +303,8 @@ var catalog = map[string]map[string]string{
 		"auth.password_reset":          "Le mot de passe admin du NAS a été réinitialisé depuis {ip}. Si ce n'est pas toi, change-le et vérifie le compte de la machine",
 		"pool.space":                   "Le pool {pool} est rempli à plus de {threshold} % : il reste {free}",
 		"system.space":                 "Le disque système du NAS (carte SD) est rempli à plus de {threshold} % : il reste {free}",
+		"share.withheld":               "Le partage {share} n'est pas servi : le pool {pool} n'est pas monté à sa place",
+		"update.available":             "NasBuster {version} est disponible (version installée : {installed}) : Réglages, Mises à jour",
 	},
 }
 

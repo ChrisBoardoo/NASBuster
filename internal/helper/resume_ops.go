@@ -120,17 +120,19 @@ func (o *Ops) poolResume(ctx context.Context, a PoolResumeArgs) (PoolResumeResul
 	// Stopping the mount stops what requires it (Docker, when its data is on
 	// the pool): those that ran are started again afterwards.
 	dependents := o.activeDependents(ctx, unit)
-	if err := o.checkTimeout(ctx, 2*time.Minute, "systemctl", "stop", unit); err != nil || o.mountInfo(ctx, mnt).Mounted {
-		o.startUnits(ctx, dependents)
-		// The unmount was refused: the pool is still mounted as before.
+	if err := o.checkTimeout(ctx, poolStepTimeout, "systemctl", "stop", unit); err != nil || o.mountInfo(ctx, mnt).Mounted {
+		// The unmount was refused: the pool is still mounted as before, but
+		// systemd stopped the dependents before trying it. They are started
+		// again, and the refusal names those that do not come back.
+		down := o.startAgain(ctx, a.Name, dependents)
 		if holders := append(o.fileHolders(mnt), o.mountHolders(mnt)...); len(holders) > 0 {
-			return none, errorf(CodePoolInUse, "pool %s is still used by %s", a.Name, strings.Join(holders, ", ")).
-				with(map[string]any{"holders": holders})
+			return none, stillStopped(errorf(CodePoolInUse, "pool %s is still used by %s", a.Name, strings.Join(holders, ", ")).
+				with(map[string]any{"holders": holders}), down)
 		}
 		if err == nil {
 			err = errorf(CodeFailed, "pool %s is still mounted", a.Name)
 		}
-		return none, err
+		return none, stillStopped(err, down)
 	}
 	// Unmounted, the filesystem accepts the disk under its new name; while
 	// mounted, the kernel refused it ("duplicate device").
@@ -139,20 +141,30 @@ func (o *Ops) poolResume(ctx context.Context, a PoolResumeArgs) (PoolResumeResul
 	// the pool stays unmounted on purpose: a degraded mount now could pick the
 	// stale disk that just came back, if the good one dropped meanwhile. The
 	// page then offers the explicit degraded mount, with its warning (ADR-0012).
-	if err := o.checkTimeout(ctx, 2*time.Minute, "systemctl", "start", unit); err != nil {
+	if err := o.checkTimeout(ctx, poolStepTimeout, "systemctl", "start", unit); err != nil {
 		o.logger().Error("resume: the pool stays unmounted", "pool", a.Name, "err", err.Message)
-		return none, err
+		// What the unmount stopped stays stopped (started now, it would write
+		// to the SD card): the answer names it.
+		return none, stillStopped(err, dependents)
 	}
-	o.startUnits(ctx, dependents)
+	// systemd said yes: the services are started once the kernel shows the
+	// pool mounted, not on that word alone.
+	if !o.poolMounted(ctx, a.Name) {
+		o.logger().Error("resume: the pool is not mounted after its unit started", "pool", a.Name)
+		return none, stillStopped(errorf(CodeFailed, "pool %s is not mounted as expected", a.Name), dependents)
+	}
+	// From here on the pool is back, whatever becomes of its services: every
+	// answer names those that do not run again.
+	down := o.startUnits(ctx, dependents)
 	after, err := o.poolStatus(ctx, PoolArgs{Name: a.Name})
 	if err != nil {
-		return none, err
+		return none, stillStopped(err, down)
 	}
 	if !after.Mounted || after.MountedDegraded || after.MissingDevices > 0 {
-		return none, errorf(CodeFailed, "pool %s did not take its disk back", a.Name)
+		return none, stillStopped(errorf(CodeFailed, "pool %s did not take its disk back", a.Name), down)
 	}
 
-	out := PoolResumeResult{Remounted: true}
+	out := PoolResumeResult{Remounted: true, Stopped: down}
 	var pre []string
 	if after.MixedProfiles {
 		data, meta := storage.TargetProfiles(after.Profiles)
@@ -166,7 +178,7 @@ func (o *Ops) poolResume(ctx context.Context, a PoolResumeArgs) (PoolResumeResul
 		pre = append(pre, balance+" "+mnt)
 	}
 	if err := o.startPoolJob(ctx, apps.PoolJob(apps.ResyncJob, a.Name), pre, []string{btrfsBin, "scrub", "start", "-B", mnt}); err != nil {
-		return out, err
+		return out, stillStopped(err, down)
 	}
 	out.ResyncStarted = true
 	return out, nil
@@ -175,15 +187,8 @@ func (o *Ops) poolResume(ctx context.Context, a PoolResumeArgs) (PoolResumeResul
 // activeDependents lists the running services that require a mount unit
 // (Docker's RequiresMountsFor): stopping the mount stops them too.
 func (o *Ops) activeDependents(ctx context.Context, unit string) []string {
-	res, err := o.Run.Run(ctx, "systemctl", "show", unit, "-p", "RequiredBy", "--value")
-	if err != nil || res.ExitCode != 0 {
-		return nil
-	}
 	var out []string
-	for _, u := range strings.Fields(string(res.Stdout)) {
-		if !strings.HasSuffix(u, ".service") {
-			continue // the mounts below the pool (Docker's overlays) follow their service
-		}
+	for _, u := range o.requiredServices(ctx, unit) {
 		if r, err := o.Run.Run(ctx, "systemctl", "is-active", u); err == nil && r.ExitCode == 0 {
 			out = append(out, u)
 		}
@@ -191,10 +196,186 @@ func (o *Ops) activeDependents(ctx context.Context, unit string) []string {
 	return out
 }
 
-func (o *Ops) startUnits(ctx context.Context, units []string) {
-	for _, u := range units {
-		o.try(ctx, "systemctl", "start", u)
+// requiredServices lists the services that require a mount unit, among the
+// units systemd has loaded. None when systemd does not answer.
+func (o *Ops) requiredServices(ctx context.Context, unit string) []string {
+	res, err := o.Run.Run(ctx, "systemctl", "show", unit, "-p", "RequiredBy", "--value")
+	if err != nil || res.ExitCode != 0 {
+		return nil
 	}
+	var out []string
+	for _, u := range strings.Fields(string(res.Stdout)) {
+		// The mounts below the pool (Docker's overlays) follow their service.
+		if strings.HasSuffix(u, ".service") {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// bootDependents lists the services that require a mount unit, do not run,
+// and that a boot would start: enabled ones. For a pool that is not mounted
+// when a repair begins, there is no running service to remember: Docker
+// failed at boot with its mount, or an earlier try stopped it. A service the
+// admin disabled or masked, or one that only runs when another unit asks for
+// it ("static"), is left alone. One the admin stopped by hand but left
+// enabled is started, as the next boot would: the two cannot be told apart.
+// "Not running" is anything but active: a service that failed at boot with
+// its mount is the very case, and one still "activating" only gets a start
+// job it already has. systemd only lists the units it has loaded: one it
+// forgot is not started.
+func (o *Ops) bootDependents(ctx context.Context, unit string) []string {
+	var out []string
+	for _, u := range o.requiredServices(ctx, unit) {
+		if r, err := o.Run.Run(ctx, "systemctl", "is-active", u); err != nil || r.ExitCode == 0 {
+			continue // already running, or unknown
+		}
+		r, err := o.Run.Run(ctx, "systemctl", "is-enabled", u)
+		if err != nil {
+			continue
+		}
+		// The word, not the exit code: is-enabled also answers 0 for
+		// "static", "alias" and "indirect" units.
+		if state := strings.TrimSpace(string(r.Stdout)); state == "enabled" || state == "enabled-runtime" {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// serviceStartTimeout bounds the wait for one service's start job: Docker
+// brings its containers back before it reports ready.
+const serviceStartTimeout = time.Minute
+
+// poolStepTimeout bounds one step of a repair that remounts a pool: the stop
+// of its mount unit (systemd stops Docker and its containers first), the
+// assembly or the mount, the start of the mount unit.
+const poolStepTimeout = 2 * time.Minute
+
+// remountShortSteps covers the short steps of such a repair that have a limit
+// of their own: stopping the arrays that hold a member, udev settling, taking
+// back the members a forced assembly left out.
+const remountShortSteps = time.Minute
+
+// RemountBudget is how long a repair that remounts a pool (degraded mount,
+// resume, reassembly) takes when each step it gives a limit to goes to that
+// limit: the stop of the mount unit, the assembly or the mount, the start of
+// the mount unit, the short steps, then one service tied to the pool
+// (Docker). TestRemountBudgetCoversEveryStep sums the limits of the commands
+// really run. A caller that gives up sooner loses the answer, not the repair:
+// the names of the services that do not run would never reach the screen.
+// The API waits longer than this. Not covered: a second slow service tied to
+// the same pool, and the many short reads (findmnt, mdadm --examine, systemctl
+// show), which take milliseconds and only have the runner's default limit.
+const RemountBudget = 3*poolStepTimeout + remountShortSteps + serviceStartTimeout
+
+// startUnits starts the services of a pool that is mounted, and returns those
+// that do not run afterwards (never nil): the caller's answer names them. A
+// start job that fails says so. When the helper gives up on a slow one,
+// systemd goes on with it (seen in the lab, tools/lab/probe-services.sh):
+// what is-active answers then decides, and anything but "active" counts as
+// not running, an answer that cannot be read included.
+func (o *Ops) startUnits(ctx context.Context, units []string) []string {
+	down := []string{}
+	for _, u := range units {
+		err := o.checkTimeout(ctx, serviceStartTimeout, "systemctl", "start", u)
+		if err == nil {
+			continue
+		}
+		if o.unitActive(ctx, u) {
+			continue // up meanwhile
+		}
+		o.logger().Warn("a service that needs the pool does not run", "unit", u, "err", err.Message)
+		down = append(down, u)
+	}
+	return down
+}
+
+// unitActive asks systemd whether a unit runs, on a short clock of its own:
+// the answer is wanted even when the request's time ran out during the start
+// it follows (systemd goes on with that start). An answer that cannot be read
+// is a no.
+func (o *Ops) unitActive(ctx context.Context, unit string) bool {
+	_, active := o.unitState(ctx, unit)
+	return active
+}
+
+// unitState is unitActive with systemd's word for the unit ("activating",
+// "failed", "inactive"…), "" when it did not answer.
+func (o *Ops) unitState(ctx context.Context, unit string) (state string, active bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	r, err := o.Run.Run(ctx, "systemctl", "is-active", unit)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(r.Stdout)), r.ExitCode == 0
+}
+
+// unitResult reads systemd's Result of a unit: why its last run ended
+// ("exit-code", "start-limit-hit"). "" when systemd does not answer.
+func (o *Ops) unitResult(ctx context.Context, unit string) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	r, err := o.Run.Run(ctx, "systemctl", "show", unit, "-p", "Result", "--value")
+	if err != nil || r.ExitCode != 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(r.Stdout))
+}
+
+// startAgain starts the services systemd stopped ahead of an unmount that was
+// refused, and returns those that do not run (never nil). The pool is read
+// again first: a stop that failed late may have unmounted it after all, and no
+// service is started without its pool (it would write to the SD card).
+func (o *Ops) startAgain(ctx context.Context, pool string, dependents []string) []string {
+	if !o.poolMounted(ctx, pool) {
+		o.logger().Warn("the pool is not mounted after a refused unmount: services left stopped", "pool", pool, "services", dependents)
+		return append([]string{}, dependents...)
+	}
+	return o.startUnits(ctx, dependents)
+}
+
+// stillStopped names, in the error of a repair that left the pool unmounted,
+// the services that need it and stay stopped (params.stopped).
+func stillStopped(err *Error, services []string) *Error {
+	if len(services) == 0 {
+		return err
+	}
+	if err.Params == nil {
+		err.Params = map[string]any{}
+	}
+	err.Params["stopped"] = services
+	return err
+}
+
+// startBootDependents starts, once a pool that was down is mounted again by
+// an explicit degraded mount, the services a boot would have started with it
+// (bootDependents). A mirror is then mounted by hand (the unit mounts without
+// "degraded"): systemd learns of that mount from the kernel, not from the
+// helper. The services are started once it shows the mount unit active; if
+// it does not, none is started on a guess, and the next boot starts them.
+// Returns the services that do not run in the end (never nil).
+func (o *Ops) startBootDependents(ctx context.Context, pool string) []string {
+	unit := storage.MountUnitName(pool)
+	dependents := o.bootDependents(ctx, unit)
+	if len(dependents) == 0 {
+		return []string{}
+	}
+	for try := 0; ; try++ {
+		if ctx.Err() != nil {
+			return dependents // the request is gone: nothing more is started for it
+		}
+		if r, err := o.Run.Run(ctx, "systemctl", "is-active", unit); err == nil && r.ExitCode == 0 {
+			break
+		}
+		if try == 9 {
+			o.logger().Warn("systemd does not show the pool mounted: services left stopped", "pool", pool, "services", dependents)
+			return dependents
+		}
+		o.sleep(500 * time.Millisecond)
+	}
+	return o.startUnits(ctx, dependents)
 }
 
 // mdReturned lists the partitions of a parity pool's array that are plugged in
@@ -262,7 +443,7 @@ func (o *Ops) mdResume(ctx context.Context, name string, md *storage.MDStatus) (
 			}
 		}
 	}
-	return PoolResumeResult{ResyncStarted: true}, nil
+	return PoolResumeResult{ResyncStarted: true, Stopped: []string{}}, nil
 }
 
 // resyncRunning reports whether the pool's resync job (ADR-0027) still runs:

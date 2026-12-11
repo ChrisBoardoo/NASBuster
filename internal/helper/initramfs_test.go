@@ -55,7 +55,7 @@ func newInitramfsEnv(t *testing.T, conf string) *initramfsEnv {
 			if e.unit == "failed" {
 				result = "exit-code"
 			}
-			return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + e.unit + "\nResult=" + result + "\nExecMainStatus=0\n")}, nil
+			return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + e.unit + "\nResult=" + result + "\nExecMainStatus=0\nInvocationID=8d707a6c7227473a978accc78290c37b\n")}, nil
 		}
 		return sysexec.Result{}, nil
 	})

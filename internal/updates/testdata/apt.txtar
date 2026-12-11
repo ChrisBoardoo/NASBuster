@@ -1,0 +1,187 @@
+Real outputs of apt 3.0.4 and dpkg 1.22.22 (Debian 13), copied word for word.
+Fake repository: tools/lab/probe-apt.sh (throwaway container, 2026-12-10).
+"pi5": the test Raspberry Pi 5, Raspberry Pi OS Lite, the same day.
+
+-- simulate: upgrade --with-new-pkgs --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  nbdep
+The following packages have been kept back:
+  nbnew
+The following packages will be upgraded:
+  nbprobe
+1 upgraded, 1 newly installed, 0 to remove and 1 not upgraded.
+Inst nbdep (1.0 stable [all])
+Inst nbprobe [1.0] (1.1 stable [all])
+Conf nbdep (1.0 stable [all])
+Conf nbprobe (1.1 stable [all])
+-- simulate: nothing but a package kept back --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages have been kept back:
+  nbnew
+0 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.
+-- simulate: dpkg interrupted --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  nbdep
+The following packages have been kept back:
+  nbnew
+The following packages will be upgraded:
+  nbprobe
+1 upgraded, 1 newly installed, 0 to remove and 1 not upgraded.
+1 not fully installed or removed.
+Inst nbdep (1.0 stable [all])
+Inst nbprobe [1.0] (1.1 stable [all])
+Conf nbdep (1.0 stable [all])
+Conf nbprobe (1.1 stable [all])
+Conf nbslow (1.2 stable [all])
+-- simulate: dist-upgrade removes --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be REMOVED:
+  nbold
+The following NEW packages will be installed:
+  nbdep
+The following packages will be upgraded:
+  nbnew nbprobe
+2 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.
+Remv nbold [1.0]
+Inst nbdep (1.0 stable [all])
+Inst nbnew [1.0] (1.1 stable [all])
+Inst nbprobe [1.0] (1.1 stable [all])
+Conf nbdep (1.0 stable [all])
+Conf nbnew (1.1 stable [all])
+Conf nbprobe (1.1 stable [all])
+-- pi5 simulate: upgrade --with-new-pkgs --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages have been kept back:
+  libcamera-ipa librpicam-app1 rpicam-apps-core
+0 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.
+-- pi5 simulate: full-upgrade --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be REMOVED:
+  libcamera0.7
+The following NEW packages will be installed:
+  libcamera0.8
+The following packages will be upgraded:
+  libcamera-ipa librpicam-app1 rpicam-apps-core
+3 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.
+Inst libcamera0.8 (0.8.0+rpt20261104-1 Raspberry Pi Foundation:stable [arm64]) []
+Inst rpicam-apps-core [1.14.0-1] (1.15.0-1 Raspberry Pi Foundation:stable [arm64]) []
+Inst librpicam-app1 [1.14.0-1] (1.15.0-1 Raspberry Pi Foundation:stable [arm64]) []
+Remv libcamera0.7 [0.7.2+rpt20261009-1] [libcamera-ipa:arm64 ]
+Inst libcamera-ipa [0.7.2+rpt20261009-1] (0.8.0+rpt20261104-1 Raspberry Pi Foundation:stable [arm64])
+Conf libcamera0.8 (0.8.0+rpt20261104-1 Raspberry Pi Foundation:stable [arm64])
+Conf rpicam-apps-core (1.15.0-1 Raspberry Pi Foundation:stable [arm64])
+Conf librpicam-app1 (1.15.0-1 Raspberry Pi Foundation:stable [arm64])
+Conf libcamera-ipa (0.8.0+rpt20261104-1 Raspberry Pi Foundation:stable [arm64])
+-- policy: a newer candidate --
+nbprobe:
+  Installed: 1.0
+  Candidate: 1.1
+  Version table:
+     1.1 500
+        500 file:/work/repo stable/main all Packages
+ *** 1.0 500
+        500 file:/work/repo stable/main all Packages
+        100 /var/lib/dpkg/status
+-- policy: not installed --
+nbdep:
+  Installed: (none)
+  Candidate: 1.0
+  Version table:
+     1.0 500
+        500 file:/work/repo stable/main all Packages
+-- pi5 policy: a development build above the repository --
+nasbuster:
+  Installed: 0.1.1+dev202612091132.gb7da6e8
+  Candidate: 0.1.1+dev202612091132.gb7da6e8
+  Version table:
+ *** 0.1.1+dev202612091132.gb7da6e8 100
+        100 /var/lib/dpkg/status
+     0.1.1 500
+        500 https://chrisboardoo.github.io/NASBuster stable/main arm64 Packages
+     0.1.0 500
+        500 https://chrisboardoo.github.io/NASBuster stable/main arm64 Packages
+-- update: fine --
+Get:1 file:/work/repo stable InRelease [1688 B]
+Get:1 file:/work/repo stable InRelease [1688 B]
+Get:2 file:/work/repo stable/main all Packages [889 B]
+Reading package lists...
+-- update: a source does not answer --
+Get:1 file:/work/repo stable InRelease [1688 B]
+Ign:2 http://127.0.0.1:9/debian stable InRelease
+Get:1 file:/work/repo stable InRelease [1688 B]
+Ign:2 http://127.0.0.1:9/debian stable InRelease
+Ign:2 http://127.0.0.1:9/debian stable InRelease
+Err:2 http://127.0.0.1:9/debian stable InRelease
+  Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)
+  Unable to connect to 127.0.0.1:9:
+Reading package lists...
+E: Failed to fetch http://127.0.0.1:9/debian/dists/stable/InRelease  Unable to connect to 127.0.0.1:9:
+E: Some index files failed to download. They have been ignored, or old ones used instead.
+-- update: signed by another key --
+Get:1 file:/work/repo stable InRelease [1688 B]
+Get:1 file:/work/repo stable InRelease [1688 B]
+Err:1 file:/work/repo stable InRelease
+  Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key BE5338AE12FA66DD320DC6F9B10D1B788357DD3E, which is needed to verify signature.
+Reading package lists...
+W: An error occurred during the signature verification. The repository is not updated and the previous index files will be used. OpenPGP signature verification failed: file:/work/repo stable InRelease: Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key BE5338AE12FA66DD320DC6F9B10D1B788357DD3E, which is needed to verify signature.
+E: Failed to fetch file:/work/repo/dists/stable/InRelease  Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key BE5338AE12FA66DD320DC6F9B10D1B788357DD3E, which is needed to verify signature.
+E: Some index files failed to download. They have been ignored, or old ones used instead.
+-- update: tampered index, without --error-on=any --
+Get:1 file:/work/repo stable InRelease [1688 B]
+Get:1 file:/work/repo stable InRelease [1688 B]
+Err:1 file:/work/repo stable InRelease
+  Sub-process /usr/bin/sqv returned an error code (1), error message is: Verifying signature:            Message has been manipulated
+Reading package lists...
+W: An error occurred during the signature verification. The repository is not updated and the previous index files will be used. OpenPGP signature verification failed: file:/work/repo stable InRelease: Sub-process /usr/bin/sqv returned an error code (1), error message is: Verifying signature:            Message has been manipulated
+W: Failed to fetch file:/work/repo/dists/stable/InRelease  Sub-process /usr/bin/sqv returned an error code (1), error message is: Verifying signature:            Message has been manipulated
+W: Some index files failed to download. They have been ignored, or old ones used instead.
+-- audit: half configured --
+The following packages are only half configured, probably due to problems
+configuring them the first time.  The configuration should be retried using
+dpkg --configure <package> or the configure menu option in dselect:
+ nbslow               probe package nbslow
+
+-- audit: another dpkg is at work --
+Another process has locked the database for writing, and might currently be
+modifying it, some of the following problems might just be due to that.
+
+The following packages are only half configured, probably due to problems
+configuring them the first time.  The configuration should be retried using
+dpkg --configure <package> or the configure menu option in dselect:
+ nbslow               probe package nbslow
+
+-- install: dpkg was interrupted --
+E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.
+-- install: the lock is held --
+Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 920 (apt-get)...
+E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?
+-- install: a removal is needed, --no-remove --
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following packages will be REMOVED:
+  nbold
+The following packages will be upgraded:
+  nbnew
+1 upgraded, 0 newly installed, 1 to remove and 1 not upgraded.
+E: Packages need to be removed but remove is disabled.

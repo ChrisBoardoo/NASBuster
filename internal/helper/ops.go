@@ -66,7 +66,67 @@ type Ops struct {
 	mdConfMu sync.Mutex
 	// idsMu keeps two creations from picking the same account number (P3).
 	idsMu sync.Mutex
+	// updateMu: one update operation at a time (ADR-0041): two starts would
+	// both pass the checks. Its wait ends with the request (R36).
+	updateMu ctxMutex
+	// notesMu: one reading of the release notes at a time (one fixed
+	// folder). Not updateMu: unpacking takes up to 2 minutes, and nothing
+	// else has to wait for it.
+	notesMu ctxMutex
+	// running counts the operations under way that an update would cut
+	// (duringUpdateRefused): an update or a restart waits for them.
+	running opsRunning
 }
+
+type callerKey struct{}
+
+// withCaller tells the operations when the caller of a request has left:
+// gone is done then. Only waits use it, never the work itself.
+func withCaller(ctx, gone context.Context) context.Context {
+	return context.WithValue(ctx, callerKey{}, gone)
+}
+
+// callerGone is closed once the caller of the request has left; nil (never
+// ready) when the request did not come through the socket.
+func callerGone(ctx context.Context) <-chan struct{} {
+	if gone, ok := ctx.Value(callerKey{}).(context.Context); ok {
+		return gone.Done()
+	}
+	return nil
+}
+
+// ctxMutex is a mutex whose wait ends with the request: an operation queued
+// behind a long one is given up when its caller is gone, rather than run
+// after it for nobody. The zero value is ready.
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) lock(ctx context.Context) *Error {
+	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
+	left := callerGone(ctx)
+	// A request already given up is not run, even with the lock free
+	// (select picks at random among ready cases).
+	select {
+	case <-left:
+		return errorf(CodeSystemBusy, "the caller left while another update operation was under way")
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return errorf(CodeSystemBusy, "gave up waiting for another update operation: %v", err)
+	}
+	select {
+	case m.ch <- struct{}{}:
+		return nil
+	case <-left:
+		return errorf(CodeSystemBusy, "the caller left while another update operation was under way")
+	case <-ctx.Done():
+		return errorf(CodeSystemBusy, "gave up waiting for another update operation: %v", ctx.Err())
+	}
+}
+
+func (m *ctxMutex) unlock() { <-m.ch }
 
 // poolBusy lets one operation at a time change a pool's disks or array: a
 // second click, or the scheduler, could stop what the first just started
@@ -132,13 +192,24 @@ func writeSysfs(p string, value []byte) error {
 }
 
 // exclusive runs an operation that changes a pool's disks or array, alone
-// on that pool (an invalid name is refused by the operation itself).
-func (o *Ops) exclusive(pool string, op func() (any, *Error)) (any, *Error) {
+// on that pool (an invalid name is refused by the operation itself), and
+// never while an update installs: the package stops this helper, which would
+// leave the operation half way. The pool is taken first: an update that
+// starts after this answer sees it held and waits.
+func (o *Ops) exclusive(ctx context.Context, pool string, op func() (any, *Error)) (any, *Error) {
 	unlock, err := o.lockPool(pool)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	if err := o.updateMu.lock(ctx); err != nil {
+		return nil, err
+	}
+	err = o.refuseDuringUpdate(ctx)
+	o.updateMu.unlock()
+	if err != nil {
+		return nil, err
+	}
 	return op()
 }
 
@@ -151,7 +222,15 @@ func (o *Ops) logger() *slog.Logger {
 
 // Dispatch runs one request. It is the single entry point for every
 // privileged action: unknown operations and unknown fields are rejected.
+// What an update would cut is refused while one installs (duringUpdate).
 func (o *Ops) Dispatch(ctx context.Context, req Request) (any, *Error) {
+	if updateRuleOf(req.Op) == duringUpdateRefused {
+		return o.notDuringUpdate(ctx, req.Op, func() (any, *Error) { return o.dispatch(ctx, req) })
+	}
+	return o.dispatch(ctx, req)
+}
+
+func (o *Ops) dispatch(ctx context.Context, req Request) (any, *Error) {
 	switch req.Op {
 	case OpPing:
 		return PingResult{Pong: true, Version: buildinfo.Version}, nil
@@ -251,6 +330,26 @@ func (o *Ops) Dispatch(ctx context.Context, req Request) (any, *Error) {
 			return nil, err
 		}
 		return o.appUpdate(ctx, args)
+	case OpEngineStart:
+		return o.engineStart(ctx)
+	case OpUpdateRefresh:
+		return o.updateRefresh(ctx)
+	case OpUpdateStatus:
+		return o.updateStatus(ctx)
+	case OpUpdateNotes:
+		var args UpdateNotesArgs
+		if err := decodeArgs(req.Args, &args); err != nil {
+			return nil, err
+		}
+		return o.updateNotes(ctx, args)
+	case OpUpdateStart:
+		var args UpdateStartArgs
+		if err := decodeArgs(req.Args, &args); err != nil {
+			return nil, err
+		}
+		return o.updateStart(ctx, args)
+	case OpReboot:
+		return o.reboot(ctx)
 	case OpEngineRemove:
 		var args EngineRemoveArgs
 		if err := decodeArgs(req.Args, &args); err != nil {
@@ -319,7 +418,7 @@ func (o *Ops) Dispatch(ctx context.Context, req Request) (any, *Error) {
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
-		res, err := o.exclusive(args.Name, func() (any, *Error) {
+		res, err := o.exclusive(ctx, args.Name, func() (any, *Error) {
 			switch req.Op {
 			case OpPoolDestroy:
 				return o.poolDestroy(ctx, args)
@@ -337,13 +436,13 @@ func (o *Ops) Dispatch(ctx context.Context, req Request) (any, *Error) {
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
-		return o.exclusive(args.Name, func() (any, *Error) { return o.poolReplace(ctx, args) })
+		return o.exclusive(ctx, args.Name, func() (any, *Error) { return o.poolReplace(ctx, args) })
 	case OpPoolResume:
 		var args PoolResumeArgs
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
-		return o.exclusive(args.Name, func() (any, *Error) { return o.poolResume(ctx, args) })
+		return o.exclusive(ctx, args.Name, func() (any, *Error) { return o.poolResume(ctx, args) })
 	case OpPoolUnitsRefresh:
 		return o.poolUnitsRefresh(ctx)
 	case OpEngineRefresh:
@@ -361,20 +460,20 @@ func (o *Ops) Dispatch(ctx context.Context, req Request) (any, *Error) {
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
-		return o.exclusive(args.Name, func() (any, *Error) { return o.poolReassemble(ctx, args) })
+		return o.exclusive(ctx, args.Name, func() (any, *Error) { return o.poolReassemble(ctx, args) })
 	case OpPoolRepairParity:
 		var args PoolArgs
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
-		return o.exclusive(args.Name, func() (any, *Error) { return o.poolRepairParity(ctx, args) })
+		return o.exclusive(ctx, args.Name, func() (any, *Error) { return o.poolRepairParity(ctx, args) })
 	case OpPoolRestore, OpPoolClearErrors:
 		var args PoolArgs
 		if err := decodeArgs(req.Args, &args); err != nil {
 			return nil, err
 		}
 		if req.Op == OpPoolRestore {
-			return o.exclusive(args.Name, func() (any, *Error) { return o.poolRestoreRedundancy(ctx, args) })
+			return o.exclusive(ctx, args.Name, func() (any, *Error) { return o.poolRestoreRedundancy(ctx, args) })
 		}
 		return o.poolClearErrors(ctx, args)
 	case OpUserCreate, OpUserSetPassword, OpUserDelete:

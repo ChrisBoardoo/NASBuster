@@ -79,6 +79,95 @@ func TestLabApps(t *testing.T) {
 		t.Fatalf("Docker wrote to the system disk: %v", err)
 	}
 
+	// "Start Docker" (R15), on the real unit with the helper's drop-in. Docker
+	// stopped while its pool is mounted: started. Its pool unmounted: refused,
+	// and Docker stays down rather than have systemd mount the pool for it.
+	stopDocker := func() {
+		t.Helper()
+		if res, err := l.run.Run(ctx, "systemctl", "stop", "docker.socket", "docker.service"); err != nil || res.ExitCode != 0 {
+			t.Fatalf("stop Docker: %v %s", err, res.Stderr)
+		}
+		if l.ops.engineStatus(ctx).Active {
+			t.Fatal("Docker still runs after its stop")
+		}
+	}
+	stopDocker()
+	started, serr := l.ops.engineStart(ctx)
+	if serr != nil || !started.Active || started.State != "active" || started.Pool != pool {
+		t.Fatalf("start = %+v %v", started, serr)
+	}
+	if res, _ := l.run.Run(ctx, "docker", "info", "--format", "{{.DockerRootDir}}"); strings.TrimSpace(string(res.Stdout)) != apps.EngineDir(pool) {
+		t.Fatalf("docker info after the start = %q %s", res.Stdout, res.Stderr)
+	}
+	stopDocker()
+	mountUnit := storage.MountUnitName(pool)
+	// Whatever fails below, the pool is mounted again before the cleanup above
+	// (LIFO), which deletes Docker's data on it. The drop-in removed further
+	// down needs no such care: that cleanup removes its whole folder.
+	t.Cleanup(func() { l.run.Run(ctx, "systemctl", "start", mountUnit) })
+	if res, err := l.run.Run(ctx, "systemctl", "stop", mountUnit); err != nil || res.ExitCode != 0 {
+		t.Fatalf("unmount the pool: %v %s", err, res.Stderr)
+	}
+	if _, serr := l.ops.engineStart(ctx); errCode(serr) != CodePoolNotMounted {
+		t.Fatalf("start without the pool = %v", serr)
+	}
+	if l.ops.engineStatus(ctx).Active || l.ops.mountInfo(ctx, storage.MountPoint(pool)).Mounted {
+		t.Fatal("the refusal started Docker or mounted the pool")
+	}
+	if res, err := l.run.Run(ctx, "systemctl", "start", mountUnit); err != nil || res.ExitCode != 0 {
+		t.Fatalf("mount the pool again: %v %s", err, res.Stderr)
+	}
+	// Its drop-in gone, systemd no longer ties Docker to the pool: refused too.
+	dropIn := filepath.Join(l.ops.UnitDir, apps.DropInName)
+	tie, rerr := os.ReadFile(dropIn)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	reload := func() {
+		t.Helper()
+		if res, err := l.run.Run(ctx, "systemctl", "daemon-reload"); err != nil || res.ExitCode != 0 {
+			t.Fatalf("daemon-reload: %v %s", err, res.Stderr)
+		}
+	}
+	if err := os.Remove(dropIn); err != nil {
+		t.Fatal(err)
+	}
+	reload()
+	_, serr = l.ops.engineStart(ctx)
+	if werr := os.WriteFile(dropIn, tie, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	reload()
+	if errCode(serr) != CodeEngineUntied || l.ops.engineStatus(ctx).Active {
+		t.Fatalf("start of a Docker that nothing ties to its pool = %v", serr)
+	}
+	if started, serr := l.ops.engineStart(ctx); serr != nil || !started.Active {
+		t.Fatalf("start with the pool back = %+v %v", started, serr)
+	}
+	// Debian's docker.service allows 3 starts a minute (tools/lab/probe-services.sh):
+	// the installation's and the two above. systemd refuses the next one, and
+	// the answer says why. A slow lab may have let the minute end: the count
+	// then starts again, and the limit is met within three more starts.
+	var limited EngineStartResult
+	for try := 1; try <= 4 && limited.Result != ResultStartLimit; try++ {
+		stopDocker()
+		var lerr *Error
+		if limited, lerr = l.ops.engineStart(ctx); lerr != nil {
+			t.Fatalf("start %d after the three allowed = %v", try, lerr)
+		}
+	}
+	if limited.Active || limited.State != "failed" || limited.Result != ResultStartLimit || l.ops.engineStatus(ctx).Active {
+		t.Fatalf("start beyond the limit = %+v", limited)
+	}
+	// The helper never lifts the limit; an admin can, and so does this test,
+	// which starts Docker again below.
+	if res, err := l.run.Run(ctx, "systemctl", "reset-failed", "docker.service"); err != nil || res.ExitCode != 0 {
+		t.Fatalf("reset-failed: %v %s", err, res.Stderr)
+	}
+	if started, serr := l.ops.engineStart(ctx); serr != nil || !started.Active || started.Result != "" {
+		t.Fatalf("start once the limit is lifted = %+v %v", started, serr)
+	}
+
 	// A broken compose file is refused before anything runs.
 	if _, err := l.ops.appDeploy(ctx, AppDeployArgs{Pool: pool, Name: "broken", Compose: "services: ["}); errCode(err) != CodeComposeInvalid {
 		t.Fatalf("broken compose: %v", err)
@@ -153,7 +242,11 @@ func TestLabApps(t *testing.T) {
 	if err := os.Rename(html, moved); err != nil {
 		t.Fatal(err)
 	}
-	l.run.Run(ctx, "systemctl", "start", "docker.service")
+	if res, err := l.run.Run(ctx, "systemctl", "start", "docker.service"); err != nil || res.ExitCode != 0 {
+		show, _ := l.run.Run(ctx, "systemctl", "show", "docker.service", "-p", "Result", "-p", "ActiveState", "-p", "StartLimitBurst", "-p", "StartLimitIntervalUSec")
+		logs, _ := l.run.Run(ctx, "journalctl", "-u", "docker.service", "-n", "40", "--no-pager")
+		t.Fatalf("Docker did not start again: %v %s\n%s\n%s", err, res.Stderr, show.Stdout, logs.Stdout)
+	}
 	webState := func() string {
 		st, err := l.ops.appsStatus(ctx)
 		if err != nil {

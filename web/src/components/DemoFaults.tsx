@@ -2,7 +2,9 @@
 // Demo mode only (bootstrap.demo): simulate hardware events to walk every failure state.
 // POST /api/v1/demo/faults { kind: unplug | replug | errors | foreign, disk } — 404 outside demo.
 // "foreign" puts a blank disk in an old mirror "oldnas" (two make it importable); "usbkey" turns a
-// blank disk into an exFAT key with data to copy.
+// blank disk into an exFAT key with data to copy. Three name no disk: "slowdocker" (Docker's next
+// start outlasts the server's wait, so what starts it says it does not run yet), "faildocker" (its
+// next start fails) and "stopdocker" (Docker stops, its pool still mounted: Apps offers to start it).
 import { FlaskConical } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -63,7 +65,7 @@ export function DemoFaults({ pools, disks, onDone }: DemoFaultsProps) {
     setMessage('')
     try {
       await demoFault(kind, id)
-      if (kind === 'unplug') setUnplugged((list) => [...new Set([...list, id])])
+      if (kind === 'unplug' || kind === 'unplugoff') setUnplugged((list) => [...new Set([...list, id])])
       if (kind === 'replug') setUnplugged((list) => list.filter((x) => x !== id))
       setMessage(t(`demoFaults.done.${kind}`, { disk: `…${wipeSuffix(id)}` }))
       onDone()
@@ -93,6 +95,11 @@ export function DemoFaults({ pools, disks, onDone }: DemoFaultsProps) {
                 {t('demoFaults.unplug')}
               </Button>
               {members.has(disk.id) && (
+                <Button variant="ghost" size="sm" busy={busy === `unplugoff:${disk.id}`} disabled={busy !== null} onClick={() => void run('unplugoff', disk.id)}>
+                  {t('demoFaults.unplugoff')}
+                </Button>
+              )}
+              {members.has(disk.id) && (
                 <Button variant="ghost" size="sm" busy={busy === `errors:${disk.id}`} disabled={busy !== null} onClick={() => void run('errors', disk.id)}>
                   {t('demoFaults.errors')}
                 </Button>
@@ -110,6 +117,19 @@ export function DemoFaults({ pools, disks, onDone }: DemoFaultsProps) {
             </span>
           </li>
         ))}
+        <li className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-border py-3">
+          <span className="flex min-w-0 flex-col">
+            <span className="font-semibold">{t('demoFaults.docker')}</span>
+            <span className="text-xs text-muted-foreground">{t('demoFaults.dockerHint')}</span>
+          </span>
+          <span className="flex flex-wrap gap-x-2">
+            {(['stopdocker', 'slowdocker', 'faildocker'] as const).map((kind) => (
+              <Button key={kind} variant="ghost" size="sm" busy={busy === `${kind}:`} disabled={busy !== null} onClick={() => void run(kind, '')}>
+                {t(`demoFaults.${kind}`)}
+              </Button>
+            ))}
+          </span>
+        </li>
         {absent.map((id) => (
           <li key={id} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-border py-3">
             <span className="flex min-w-0 flex-col">

@@ -45,12 +45,13 @@ func TestRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const check = "   root preexec = /usr/bin/findmnt -n -t btrfs --mountpoint /srv/cwnsb/tank\n   root preexec close = yes\n"
 	for _, want := range []string{
 		Header,
 		"map to guest = never",
 		"server min protocol = SMB2_10",
-		"[archive]\n   path = /srv/cwnsb/tank/archive\n   valid users = @cwnsb-users\n   invalid users = @cwnsb-users\n",
-		"[photos]\n   path = /srv/cwnsb/tank/photos\n   valid users = alice bob\n   read only = yes\n   write list = alice\n   force group = cwnsb-share-photos\n",
+		"[archive]\n   path = /srv/cwnsb/tank/archive\n" + check + "   valid users = @cwnsb-users\n   invalid users = @cwnsb-users\n",
+		"[photos]\n   path = /srv/cwnsb/tank/photos\n" + check + "   valid users = alice bob\n   read only = yes\n   write list = alice\n   force group = cwnsb-share-photos\n",
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("smb.conf lacks:\n%s\n--- got ---\n%s", want, conf)
@@ -59,11 +60,43 @@ func TestRender(t *testing.T) {
 	if strings.Index(conf, "[archive]") > strings.Index(conf, "[photos]") {
 		t.Error("shares must be sorted")
 	}
+	// "root preexec" is the mount check (R27): no other mention of root.
+	withoutCheck := strings.ReplaceAll(conf, "root preexec", "")
 	for _, forbidden := range []string{"guest ok", "force user", "root", "admin users"} {
-		if strings.Contains(conf, forbidden) {
+		if strings.Contains(withoutCheck, forbidden) {
 			t.Errorf("smb.conf must never contain %q", forbidden)
 		}
 	}
+}
+
+// R27: a share of a pool that is not mounted stays in smb.conf; if its folder
+// appeared under the empty mount point (on the SD card), or another file
+// system were mounted there, smbd would serve it (tools/lab/probe-smbmount.sh).
+// Each share checks its pool's Btrfs is mounted before every connection.
+func TestRenderChecksThePoolIsMountedOnEveryConnection(t *testing.T) {
+	conf, err := Render([]Share{{Name: "photos", Pool: "tank"}, {Name: "backup", Pool: "data", TimeMachine: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for share, pool := range map[string]string{"photos": "tank", "backup": "data"} {
+		sec := section(conf, share)
+		want := "   root preexec = /usr/bin/findmnt -n -t btrfs --mountpoint /srv/cwnsb/" + pool + "\n   root preexec close = yes\n"
+		if !strings.Contains(sec, want) {
+			t.Errorf("[%s] lacks the mount check:\n%s\n--- got ---\n%s", share, want, sec)
+		}
+	}
+}
+
+// section returns one share's lines of smb.conf.
+func section(conf, name string) string {
+	_, rest, ok := strings.Cut(conf, "\n["+name+"]\n")
+	if !ok {
+		return ""
+	}
+	if i := strings.Index(rest, "\n["); i >= 0 {
+		rest = rest[:i+1]
+	}
+	return rest
 }
 
 func TestRenderRejectsInjection(t *testing.T) {

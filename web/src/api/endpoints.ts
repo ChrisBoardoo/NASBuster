@@ -15,6 +15,7 @@ import type {
   ConfigBackupsResponse,
   ConfigRestoreResult,
   CreateAppRequest,
+  EngineStart,
   EngineStatus,
   Job,
   JournalLevel,
@@ -75,6 +76,9 @@ import type {
   SystemInfo,
   TimezonesResponse,
   UserResponse,
+  UpdateAction,
+  UpdateFaultKind,
+  UpdateView,
 } from './types'
 
 interface Opts {
@@ -390,10 +394,26 @@ export const locateDisk = (id: string) => request<{ seconds: number }>('POST', `
 export const wipeDisk = (id: string, confirm: string) =>
   request<{ wiped: boolean }>('POST', `/storage/disks/${seg(id)}/wipe`, { body: { confirm } })
 
-/** Explicit, never automatic: mounts a pool that didn't start because a disk is missing. */
-export async function mountDegraded(name: string, confirm: string): Promise<Pool> {
-  const res = await request<PoolResponse>('POST', `/storage/pools/${seg(name)}/mount-degraded`, { body: { confirm } })
-  return normalizePool(res.pool)
+/** Service names as the server lists them (`stopped`): always an array. */
+const serviceNames = (list: unknown): string[] => (Array.isArray(list) ? list.map(String) : [])
+
+/** A pool a repair brought back, and the services that need it yet do not run (`stopped`). */
+export interface PoolBack {
+  pool: Pool
+  stopped: string[]
+}
+
+/**
+ * Explicit, never automatic: mounts a pool that didn't start because a disk is missing. The
+ * services that need it start with it; `stopped` names those that do not run in the end.
+ */
+export async function mountDegraded(name: string, confirm: string): Promise<PoolBack> {
+  const res = await request<PoolResponse & { mount?: { stopped?: unknown } | null }>(
+    'POST',
+    `/storage/pools/${seg(name)}/mount-degraded`,
+    { body: { confirm } },
+  )
+  return { pool: normalizePool(res.pool), stopped: serviceNames(res.mount?.stopped) }
 }
 
 /** Starts a replacement in the background (202); follow it with getPool. */
@@ -410,11 +430,16 @@ export async function restoreRedundancy(name: string): Promise<RestoreStarted> {
 /**
  * Takes back a disk that was unplugged and came back (ADR-0027): closes the pool's shares,
  * remounts it, then converts and scrubs in the background (202). 409 storage.pool_in_use names
- * who keeps the pool busy.
+ * who keeps the pool busy; a remount that fails names the services it left stopped
+ * (`params.stopped`). Remounted, `stopped` names the services that did not start again.
  */
-export async function resumePool(name: string): Promise<Pool> {
-  const res = await request<PoolResponse>('POST', `/storage/pools/${seg(name)}/resume`, { body: { confirm: name } })
-  return normalizePool(res.pool)
+export async function resumePool(name: string): Promise<PoolBack> {
+  const res = await request<PoolResponse & { resume?: { stopped?: unknown } | null }>(
+    'POST',
+    `/storage/pools/${seg(name)}/resume`,
+    { body: { confirm: name } },
+  )
+  return { pool: normalizePool(res.pool), stopped: serviceNames(res.resume?.stopped) }
 }
 
 /** What a reassembly did, by member partition (kernel names: "sdc1"). */
@@ -423,6 +448,8 @@ export interface ReassembleResult {
   reAdded: string[]
   /** Left out, and still out: the pool runs without them. */
   leftOut: string[]
+  /** Services that need the pool and do not run although it is mounted again. */
+  stopped: string[]
 }
 
 /**
@@ -436,7 +463,14 @@ export async function reassemblePool(name: string, confirm: string): Promise<{ p
     { body: { confirm } },
   )
   const names = (list: unknown) => (Array.isArray(list) ? list.map(String) : [])
-  return { pool: normalizePool(res.pool), result: { reAdded: names(res.reassemble?.reAdded), leftOut: names(res.reassemble?.leftOut) } }
+  return {
+    pool: normalizePool(res.pool),
+    result: {
+      reAdded: names(res.reassemble?.reAdded),
+      leftOut: names(res.reassemble?.leftOut),
+      stopped: serviceNames(res.reassemble?.stopped),
+    },
+  }
 }
 
 /** Stops a running scrub; btrfs keeps its progress (status "aborted"). 409 storage.scrub_not_running. */
@@ -464,8 +498,8 @@ export async function destroyPool(name: string, confirm: string): Promise<PoolDe
 export const deleteShare = (name: string, confirm: string) =>
   request<void>('DELETE', `/shares/${seg(name)}`, { body: { confirm } })
 
-/** Demo mode only (404 otherwise): simulates a hardware event. */
-export const demoFault = (kind: DemoFaultKind, disk: string) =>
+/** Demo mode only (404 otherwise): simulates a hardware event. The Docker ones (`slowdocker`, `faildocker`, `stopdocker`) take no disk (`''`). */
+export const demoFault = (kind: DemoFaultKind | UpdateFaultKind, disk: string) =>
   request<void>('POST', '/demo/faults', { body: { kind, disk } })
 
 // ---- Applications (M5a)
@@ -504,6 +538,17 @@ export async function getEngine(o: Opts = {}): Promise<EngineStatus> {
 /** Starts the Docker installation (202); follow it with getJob('engine'). */
 export const installEngine = (pool: string) =>
   request<{ started: boolean }>('POST', '/apps/engine/install', { body: { pool } })
+
+/**
+ * Starts a Docker that is installed and stopped (synchronous, up to a minute). The server refuses
+ * unless the pool of its data is mounted (409 storage.pool_not_mounted, storage.pool_busy during a
+ * repair); a Docker that did not start is a 502 apps.engine_start_failed, or a 409
+ * apps.engine_start_limit when systemd refused the start (more than 3 within a minute).
+ */
+export async function startEngine(): Promise<EngineStart> {
+  const res = await request<{ start: EngineStart | null }>('POST', '/apps/engine/start')
+  return { active: res.start?.active === true, state: res.start?.state ?? '', pool: res.start?.pool ?? '' }
+}
 
 /** DESTRUCTIVE: uninstalls Docker (synchronous, up to a minute). `confirm` must be "docker". */
 export const removeEngine = (confirm: string, deleteData: boolean) =>
@@ -623,6 +668,37 @@ export async function getImportProgress(share: string, o: Opts = {}): Promise<Im
 
 /** SSE stream of `event: metrics` (EventSource needs a URL, not a fetch). */
 export const EVENTS_URL = '/api/v1/events'
+
+// ---- Updates (ADR-0041)
+
+export async function getUpdate(o: Opts = {}): Promise<UpdateView> {
+  const res = await request<UpdateView>('GET', '/system/update', o)
+  return {
+    ...res,
+    installed: res.installed ?? '',
+    candidate: res.candidate ?? '',
+    readError: res.readError ?? '',
+    checkError: res.checkError ?? '',
+    notes: { state: res.notes?.state ?? '', text: res.notes?.text ?? '' },
+    changes: res.changes ?? [],
+    keptBack: res.keptBack ?? [],
+    blocking: res.blocking ?? [],
+    reboot: res.reboot ?? { advised: false, running: '', newest: '' },
+    checkLog: res.checkLog ?? [],
+    pending: res.pending ?? null,
+    last: res.last ?? null,
+    job: normalizeJob(res.job),
+  }
+}
+
+/** Fetches apt's lists now (202); follow it with getUpdate (`checking`). */
+export const checkUpdates = () => request<void>('POST', '/system/update/check')
+
+/** Starts an update (202); follow it with getUpdate (`pending`, then `last`). */
+export const startUpdate = (action: UpdateAction) => request<void>('POST', '/system/update', { body: { action } })
+
+/** Restarts the NAS (202). The connection may drop before the answer. */
+export const rebootNas = () => request<void>('POST', '/system/reboot', { body: { confirm: 'restart' } })
 
 export const getCertificate = (o: Opts = {}) => request<CertificateView>('GET', '/system/certificate', o)
 

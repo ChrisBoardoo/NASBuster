@@ -8,7 +8,7 @@
 // read/write errors → scrub, then reset the counters; a degraded period not yet checked →
 // resync scrub; still mounted degraded → restart.
 import { ArrowRight, Combine, Plug, RotateCcw, ScanSearch, ShieldAlert, Wrench } from 'lucide-react'
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ApiError } from '../api/client'
 import {
@@ -51,20 +51,47 @@ interface PoolRepairProps {
   onOutcome: (outcome: ReassembleOutcome) => void
 }
 
-/** The end of a reassembly, for the notice the row shows once the card is gone. */
-export type ReassembleOutcome = { ok: true; result: ReassembleResult } | { ok: false; error: unknown }
+/** The repairs that unmount the pool, and may fail with it left unmounted. */
+export type UnmountingRepair = 'reassemble' | 'resume'
 
-/** Services a failed reassembly left stopped (`params.stopped`): the pool they need is not back. */
+/**
+ * The end of a reassembly, or a failed "take it back" (`during: 'resume'`), for the notice
+ * the row shows once the card is gone. `result: null`: a degraded mount or a "take it back"
+ * brought the pool back, but services that need it do not run (`stopped`).
+ */
+export type ReassembleOutcome =
+  | { ok: true; result: ReassembleResult }
+  | { ok: true; result: null; stopped: string[] }
+  | { ok: false; error: unknown; during?: UnmountingRepair }
+
+/** Services a failed repair left stopped (`params.stopped`): the pool they need is not back. */
 export function stoppedServices(error: unknown): string[] {
   const list = error instanceof ApiError ? error.params.stopped : null
   return Array.isArray(list) ? list.map(String) : []
 }
 
-export function StoppedServices({ error }: { error: unknown }) {
+export function StoppedServices({ error, during = 'reassemble' }: { error: unknown; during?: UnmountingRepair }) {
   const { t } = useTranslation()
   const services = stoppedServices(error)
   if (services.length === 0) return null
-  return <Notice status="warn">{t('repair.reassemble.stoppedServices', { services: services.join(', '), count: services.length })}</Notice>
+  return <Notice status="warn">{t(`repair.${during}.stoppedServices`, { services: services.join(', '), count: services.length })}</Notice>
+}
+
+/**
+ * The pool is back, yet services that need it do not run: their start failed, or is not over
+ * when the server answered. Nothing when every service runs.
+ */
+export function ServicesNotRunning({ services, actions }: { services: string[]; actions?: ReactNode }) {
+  const { t } = useTranslation()
+  if (services.length === 0) return null
+  return (
+    <Notice status="warn" title={t('repair.services.title', { count: services.length })} actions={actions}>
+      <span className="flex flex-col gap-2">
+        <span className="font-semibold break-all text-foreground">{services.join(', ')}</span>
+        <span>{t('repair.services.body', { count: services.length })}</span>
+      </span>
+    </Notice>
+  )
 }
 
 export function PoolRepair({ pool, kind, members, secondsLeft, known, onPool, onRefresh, onOutcome }: PoolRepairProps) {
@@ -75,10 +102,12 @@ export function PoolRepair({ pool, kind, members, secondsLeft, known, onPool, on
       return <Reassemble pool={pool} members={members} onPool={onPool} onOutcome={onOutcome} />
     case 'outOfService':
       return <OutOfService pool={pool} members={members} known={known} />
+    case 'starting':
+      return <Starting />
     case 'mountDegraded':
-      return <MountDegraded pool={pool} onPool={onPool} />
+      return <MountDegraded pool={pool} onPool={onPool} onOutcome={onOutcome} />
     case 'resume':
-      return <Resume pool={pool} members={members} onPool={onPool} />
+      return <Resume pool={pool} members={members} onPool={onPool} onOutcome={onOutcome} />
     case 'replace':
       return <ReplacePrompt pool={pool} members={members} />
     case 'progress':
@@ -263,7 +292,28 @@ function OutOfService({ pool, members, known }: { pool: Pool; members: MemberVie
 
 // ---- Unmounted because a disk is missing -----------------------------------------------
 
-function MountDegraded({ pool, onPool }: { pool: Pool; onPool: (pool: Pool) => void }) {
+// Debian starts the array without the missing disk in a moment (mdadm-last-resort): no
+// button that would race it. The row polls, and this card goes once the pool is mounted.
+function Starting() {
+  const { t } = useTranslation()
+  return (
+    <section className="flex flex-col gap-5" aria-label={t('repair.starting.title')}>
+      <Notice status="warn" title={t('repair.starting.title')}>
+        {t('repair.starting.body')}
+      </Notice>
+    </section>
+  )
+}
+
+function MountDegraded({
+  pool,
+  onPool,
+  onOutcome,
+}: {
+  pool: Pool
+  onPool: (pool: Pool) => void
+  onOutcome: (outcome: ReassembleOutcome) => void
+}) {
   const { t } = useTranslation()
   const errorMessage = useErrorMessage()
   const [open, setOpen] = useState(false)
@@ -277,7 +327,10 @@ function MountDegraded({ pool, onPool }: { pool: Pool; onPool: (pool: Pool) => v
     setBusy(true)
     setError(null)
     try {
-      onPool(await mountDegraded(pool.name, typed))
+      const done = await mountDegraded(pool.name, typed)
+      // This card goes away with the mount: the row says which services did not follow.
+      if (done.stopped.length > 0) onOutcome({ ok: true, result: null, stopped: done.stopped })
+      onPool(done.pool)
     } catch (caught) {
       setError(caught)
       setBusy(false)
@@ -338,7 +391,17 @@ function MountDegraded({ pool, onPool }: { pool: Pool; onPool: (pool: Pool) => v
 
 // ---- An unplugged disk came back: the pool uses it again only once remounted -----------
 
-function Resume({ pool, members, onPool }: { pool: Pool; members: MemberView[]; onPool: (pool: Pool) => void }) {
+function Resume({
+  pool,
+  members,
+  onPool,
+  onOutcome,
+}: {
+  pool: Pool
+  members: MemberView[]
+  onPool: (pool: Pool) => void
+  onOutcome: (outcome: ReassembleOutcome) => void
+}) {
   const { t } = useTranslation()
   const errorMessage = useErrorMessage()
   const [open, setOpen] = useState(false)
@@ -353,10 +416,15 @@ function Resume({ pool, members, onPool }: { pool: Pool; members: MemberView[]; 
     setBusy(true)
     setError(null)
     try {
-      onPool(await resumePool(pool.name))
+      const done = await resumePool(pool.name)
+      if (done.stopped.length > 0) onOutcome({ ok: true, result: null, stopped: done.stopped })
+      onPool(done.pool)
     } catch (caught) {
       setError(caught)
       setBusy(false)
+      // A remount that failed leaves the pool unmounted, and this card goes away with it:
+      // the row reads the pool again and keeps the failure (and the services left stopped).
+      onOutcome({ ok: false, error: caught, during: 'resume' })
     }
   }
 
@@ -388,6 +456,7 @@ function Resume({ pool, members, onPool }: { pool: Pool; members: MemberView[]; 
               <span className="text-foreground">{errorMessage(error)}</span>
             </Notice>
           )}
+          <StoppedServices error={error} during="resume" />
           <div className="flex flex-wrap items-center gap-x-8 gap-y-2">
             <Button busy={busy} onClick={() => void resume()}>
               {busy ? t('repair.resume.working') : t('repair.resume.confirm')}

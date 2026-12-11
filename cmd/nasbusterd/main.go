@@ -144,6 +144,9 @@ func run(cfg config, logger *slog.Logger) error {
 	)
 	if cfg.demo {
 		sys := demo.New()
+		// A new version waits in the emulated repositories: the first search
+		// for updates finds it (ADR-0041).
+		sys.PublishUpdate()
 		demoClock = func() time.Time { return sys.Clock() }
 		demoFault = sys.Fault
 		prober = system.New(sys.FS, sys.Runner)

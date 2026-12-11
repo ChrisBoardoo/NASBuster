@@ -179,6 +179,23 @@ func TestDiskLabelHidesSerial(t *testing.T) {
 	}
 }
 
+// At boot, Debian runs a parity array that lacks a disk 30 s later
+// (mdadm-last-resort, seen on the Pi 5). Meanwhile the pool is down with one
+// disk missing: the alert is the one it raises once running, never
+// pool.failed (more disks lost than the parity tolerates), and no flip-flop.
+func TestPoolStartingDegradedIsDegraded(t *testing.T) {
+	r := &storage.Reassemble{Level: "raid5", Expected: 3, Members: []string{"sdb1", "sdc1"}, Fresh: 2, Reason: storage.ReassembleMissingDisks}
+	starting := []PoolInput{{Name: "e2", Status: &storage.PoolStatus{Health: storage.HealthUnmounted, StartingDegraded: true, Reassemble: r}}}
+	if got := ids(Evaluate(starting, nil, nil)); !slices.Equal(got, []string{"pool.degraded:e2/crit"}) {
+		t.Fatalf("starting: %v", got)
+	}
+	md := &storage.MDStatus{State: "active", Level: "raid5", Active: 2, Expected: 3, Members: []string{"sdb1", "sdc1"}}
+	running := []PoolInput{{Name: "e2", Status: &storage.PoolStatus{Health: storage.HealthDegraded, Mounted: true, MissingDevices: 1, MD: md}}}
+	if got := ids(Evaluate(running, nil, nil)); !slices.Equal(got, []string{"pool.degraded:e2/crit"}) {
+		t.Fatalf("once started: %v", got)
+	}
+}
+
 func TestMissingDiskSaysWhyThePoolIsDown(t *testing.T) {
 	pools := []PoolInput{
 		{Name: "tank", Status: &storage.PoolStatus{Health: storage.HealthUnmounted, CanMountDegraded: true, MissingDevices: 1}},

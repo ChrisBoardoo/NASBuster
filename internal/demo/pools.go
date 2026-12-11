@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/crosswax/nasbuster/internal/storage"
@@ -42,7 +43,13 @@ type simArray struct {
 	recovery *simRecovery
 	out      map[string]bool // came back after udev removed it: outside until --re-add (ADR-0030)
 	stopped  bool            // mdadm --stop by kernel name, until --assemble (ADR-0032)
-	repair   time.Time       // parity repair start (zero: none)
+	// inactive: stopped by a boot without one of its disks, it still holds the
+	// members udev found, as spares ("inactive" in /proc/mdstat, no /dev/md
+	// link); lastResort is when Debian armed mdadm-last-resort@<md>.timer for
+	// it (zero: none), which runs it degraded simLastResortDelay later.
+	inactive   bool
+	lastResort time.Time
+	repair     time.Time // parity repair start (zero: none)
 	// repairFrom is md/sync_min when that repair started: it only covers the
 	// array from there on.
 	repairFrom int64
@@ -82,7 +89,7 @@ func (p *poolSim) writeSysfs(path string, value []byte) error {
 		// As the kernel (tools/lab/probe-mdrepair.sh): the window cannot move
 		// while md works, sync_min takes sectors only, sync_max also "max".
 		if a.busy() {
-			return fmt.Errorf("write %s: device or resource busy", path)
+			return &fs.PathError{Op: "write", Path: path, Err: syscall.EBUSY}
 		}
 		v := strings.TrimSpace(string(value))
 		if attr == "sync_max" && v == "max" {
@@ -196,10 +203,10 @@ func (p *poolSim) register(f *sysexec.Fake) {
 	f.Handle("dd", p.dd)
 	f.Handle("sgdisk", p.sgdisk)
 	f.Handle("blkid", p.blkid)
-	f.Handle("mdadm", p.mdadm)
+	f.Handle("mdadm", p.timed(p.mdadm))
 	f.Handle("mkfs.btrfs", p.mkfs)
 	f.Handle("systemctl", p.systemctl)
-	f.Handle("findmnt", p.findmnt)
+	f.Handle("findmnt", p.timed(p.findmnt))
 	f.Handle("btrfs", p.btrfs)
 	f.Handle("mount", p.mount)
 	f.Handle("umount", p.umount)
@@ -368,6 +375,12 @@ func (p *poolSim) mdadm(args []string) (sysexec.Result, error) {
 			return fail("mdadm --stop takes one array")
 		}
 		md, a := p.arrayAt(args[1])
+		if a != nil && a.inactive && args[1] != md {
+			// An inactive array lets its members go; Debian's timer, if still
+			// armed, then finds no array to run.
+			a.inactive, a.lastResort = false, time.Time{}
+			break
+		}
 		if a == nil || a.stopped {
 			return mdNoDevice(args[1])
 		}
@@ -451,7 +464,23 @@ func (p *poolSim) mdadm(args []string) (sysexec.Result, error) {
 		}
 	case "--assemble":
 		if len(args) < 4 || args[1] != "--force" {
-			return done, nil // demo arrays never stop on their own
+			// --assemble --run <md>, the degraded mount of a parity pool. An
+			// array that runs is left alone (demo arrays never stop on their
+			// own); one stopped by its kernel name starts again with the
+			// members that are there, if they are enough.
+			if a := p.arrays[args[len(args)-1]]; a != nil && a.stopped {
+				n := p.active(a)
+				if n < a.expected-storage.MDTolerance(a.levelName(), a.expected) {
+					plural := "s"
+					if n == 1 {
+						plural = ""
+					}
+					return mdFail(1, "mdadm: %s assembled from %d drive%s - not enough to start the array.\n", args[len(args)-1], n, plural)
+				}
+				a.stopped, a.inactive, a.lastResort, a.syncMin, a.syncMax = false, false, time.Time{}, 0, 0
+				p.sys.Files.WriteFile(args[len(args)-1], nil, 0)
+			}
+			return done, nil
 		}
 		md, uuid := "", ""
 		var parts []string
@@ -528,7 +557,7 @@ func (p *poolSim) mdadm(args []string) (sysexec.Result, error) {
 			}
 		}
 		// Forced: the parity may not match what was being written at the cut.
-		a.stopped, a.syncMin, a.syncMax, a.unchecked = false, 0, 0, true
+		a.stopped, a.inactive, a.lastResort, a.syncMin, a.syncMax, a.unchecked = false, false, time.Time{}, 0, 0, true
 		p.sys.Files.WriteFile(md, nil, 0)
 	}
 	return done, nil
@@ -612,6 +641,14 @@ func (p *poolSim) mkfs(args []string) (sysexec.Result, error) {
 	return done, nil
 }
 
+// timed answers a tool once Debian's timers that came due have run.
+func (p *poolSim) timed(tool func([]string) (sysexec.Result, error)) func([]string) (sysexec.Result, error) {
+	return func(args []string) (sysexec.Result, error) {
+		p.sys.lastResort()
+		return tool(args)
+	}
+}
+
 func poolFromUnit(unit string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(unit, "srv-cwnsb-"), ".mount")
 }
@@ -624,16 +661,74 @@ func (p *poolSim) systemctl(args []string) (sysexec.Result, error) {
 			pool.mounted = args[0] == "enable"
 		}
 	}
+	if len(args) == 4 && args[0] == "show" && strings.HasPrefix(args[1], "mdadm-last-resort@") && args[2] == "-p" {
+		// Armed: "active", "waiting". Not armed, or stopped by the md device
+		// it conflicts with once the array runs: "inactive", "dead", also for
+		// an instance systemd never loaded (tools/lab/probe-lastresort.sh).
+		kernel := strings.TrimSuffix(strings.TrimPrefix(args[1], "mdadm-last-resort@"), ".timer")
+		for _, a := range p.arrays {
+			if a.kernel == kernel && a.inactive && !a.lastResort.IsZero() {
+				return sysexec.Result{Stdout: []byte("ActiveState=active\nSubState=waiting\n")}, nil
+			}
+		}
+		return sysexec.Result{Stdout: []byte("ActiveState=inactive\nSubState=dead\n")}, nil
+	}
+	if len(args) == 2 && args[0] == "is-active" && strings.HasSuffix(args[1], ".mount") {
+		// A mount made by hand shows its unit active too (seen in the lab).
+		if pool, found := p.pools[poolFromUnit(args[1])]; found && !pool.mounted {
+			return sysexec.Result{ExitCode: 3, Stdout: []byte("inactive\n")}, nil
+		}
+		return sysexec.Result{Stdout: []byte("active\n")}, nil
+	}
 	if len(args) == 2 && (args[0] == "start" || args[0] == "stop") {
 		if pool, found := p.pools[poolFromUnit(args[1])]; found {
-			if args[0] == "start" && pool.md == "" && !p.complete(pool) {
-				return sysexec.Result{ExitCode: 1, Stderr: []byte("Job for " + args[1] + " failed")}, nil
+			// What systemd 257 answers (tools/lab/probe-services.sh, sections 3
+			// and 12). The unit mounts without "degraded": a mirror that lacks
+			// a disk fails its mount. A parity pool whose array does not run
+			// has no device to mount: systemd waits for it (90 s on a real
+			// system, nothing here) and gives up. A broken array is there,
+			// and serves nothing: the mount fails.
+			if args[0] == "start" && !pool.mounted {
+				a := p.arrays[pool.md]
+				switch {
+				case pool.md == "" && !p.complete(pool), a != nil && !a.stopped && p.arrayBroken(a):
+					return sysexec.Result{ExitCode: 1, Stderr: []byte("Job failed. See \"journalctl -xe\" for details.\n")}, nil
+				case pool.md != "" && (a == nil || a.stopped):
+					return sysexec.Result{ExitCode: 1, Stderr: []byte("A dependency job for " + args[1] + " failed. See 'journalctl -xe' for details.\n")}, nil
+				}
 			}
 			pool.mounted, pool.degraded = args[0] == "start", false
 			pool.unused = nil // a fresh mount opens every disk present
 		}
 	}
 	return done, nil
+}
+
+// arrayBroken tells whether an array lost more members than its level
+// tolerates: md then serves no data ("broken" in /proc/mdstat).
+func (p *poolSim) arrayBroken(a *simArray) bool {
+	return a.expected-p.active(a) > storage.MDTolerance(a.levelName(), a.expected)
+}
+
+// isMounted tells whether a pool is mounted (for the services that need it).
+func (p *poolSim) isMounted(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pool := p.pools[name]
+	return pool != nil && pool.mounted
+}
+
+// hidden tells whether a path lies under the mount point of a pool that is
+// not mounted: the kernel then shows the SD card there, the mount point an
+// empty folder of it. Without it, smb.apply took the share of a pool that is
+// down for a folder on the SD card (R26).
+func (p *poolSim) hidden(name string) bool {
+	rest, ok := strings.CutPrefix(name, storage.MountRoot+"/")
+	if !ok {
+		return false
+	}
+	pool, sub, ok := strings.Cut(rest, "/")
+	return ok && sub != "" && !p.isMounted(pool)
 }
 
 func (p *poolSim) mountedPool(mnt string) *simPool {
@@ -833,6 +928,17 @@ func (p *poolSim) addFiles(file func(name, content string), link func(name, targ
 			}
 		}
 		if a.stopped {
+			if a.inactive {
+				// What the Pi 5 showed at a boot without one of the disks: the
+				// members found, as spares, and no /dev/md link.
+				var held []string
+				for i, k := range a.members {
+					if !p.unplugged[k] {
+						held = append(held, fmt.Sprintf("%s1[%d](S)", k, i))
+					}
+				}
+				fmt.Fprintf(&mdstat, "%s : inactive %s\n      15627542528 blocks super 1.2\n\n", a.kernel, strings.Join(held, " "))
+			}
 			continue
 		}
 		link(strings.TrimPrefix(md, "/"), "../"+a.kernel)
@@ -1055,25 +1161,52 @@ func uuidFor(name string) string {
 // Files is an in-memory filesystem for what the helper writes in demo mode
 // (same method set as helper.Files).
 type Files struct {
-	mu    sync.Mutex
+	mu sync.Mutex
+	// main is everything but what lies under the mount point of a pool that
+	// is not mounted: sd holds that, as the SD card does on a real system.
+	main, sd fileLayer
+	// hidden tells whether a path lies under the mount point of a pool that
+	// is not mounted (set once by New, before any use): every read and write
+	// then goes to sd, and the pool's files are out of sight until it is
+	// mounted again (R28). The mount point itself is a folder of the SD card
+	// either way, in main. Called without f.mu: it takes the pools' lock,
+	// and nothing calls Files while holding that one.
+	hidden func(string) bool
+}
+
+type fileLayer struct {
 	files map[string][]byte
 	dirs  map[string]bool
 }
 
+func newFileLayer() fileLayer {
+	return fileLayer{files: map[string][]byte{}, dirs: map[string]bool{"/": true}}
+}
+
 // NewFiles returns an empty in-memory filesystem.
-func NewFiles() *Files { return &Files{files: map[string][]byte{}, dirs: map[string]bool{"/": true}} }
+func NewFiles() *Files { return &Files{main: newFileLayer(), sd: newFileLayer()} }
+
+// layer is where p lies now. Call it before taking f.mu.
+func (f *Files) layer(p string) *fileLayer {
+	if f.hidden != nil && f.hidden(p) {
+		return &f.sd
+	}
+	return &f.main
+}
 
 func (f *Files) Exists(p string) bool {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, file := f.files[p]
-	return file || f.dirs[p]
+	_, file := l.files[p]
+	return file || l.dirs[p]
 }
 
 func (f *Files) ReadFile(p string) ([]byte, error) {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	b, found := f.files[p]
+	b, found := l.files[p]
 	if !found {
 		return nil, fs.ErrNotExist
 	}
@@ -1081,36 +1214,39 @@ func (f *Files) ReadFile(p string) ([]byte, error) {
 }
 
 func (f *Files) WriteFile(p string, data []byte, _ fs.FileMode) error {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.files[p] = append([]byte(nil), data...)
+	l.files[p] = append([]byte(nil), data...)
 	for d := path.Dir(p); d != "/" && d != "."; d = path.Dir(d) {
-		f.dirs[d] = true
+		l.dirs[d] = true
 	}
 	return nil
 }
 
 func (f *Files) MkdirAll(p string, _ fs.FileMode) error {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for d := p; d != "/" && d != "."; d = path.Dir(d) {
-		f.dirs[d] = true
+		l.dirs[d] = true
 	}
 	return nil
 }
 
 // RemoveAll removes p and everything under it, as deleting a subvolume does.
 func (f *Files) RemoveAll(p string) {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for name := range f.files {
+	for name := range l.files {
 		if name == p || strings.HasPrefix(name, p+"/") {
-			delete(f.files, name)
+			delete(l.files, name)
 		}
 	}
-	for d := range f.dirs {
+	for d := range l.dirs {
 		if d == p || strings.HasPrefix(d, p+"/") {
-			delete(f.dirs, d)
+			delete(l.dirs, d)
 		}
 	}
 }
@@ -1119,34 +1255,46 @@ func (f *Files) MkdirAllIn(root, rel string, perm fs.FileMode) error {
 	return f.MkdirAll(path.Join(root, rel), perm)
 }
 
+func (f *Files) ReadFileIn(root, rel string, max int64) ([]byte, error) {
+	b, err := f.ReadFile(path.Join(root, rel))
+	if err == nil && int64(len(b)) > max {
+		return nil, fmt.Errorf("%s: more than %d bytes", rel, max)
+	}
+	return b, err
+}
+
 func (f *Files) Remove(p string) error {
+	l := f.layer(p)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, found := f.files[p]; found {
-		delete(f.files, p)
+	if _, found := l.files[p]; found {
+		delete(l.files, p)
 		return nil
 	}
-	if f.dirs[p] {
-		delete(f.dirs, p)
+	if l.dirs[p] {
+		delete(l.dirs, p)
 		return nil
 	}
 	return fs.ErrNotExist
 }
 
-// ReadDir lists the direct children of p.
+// ReadDir lists the direct children of p. Those of the mount point of a pool
+// that is not mounted are the SD card's.
 func (f *Files) ReadDir(p string) ([]string, error) {
+	l, children := f.layer(p), f.layer(path.Join(p, "child"))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.dirs[p] {
+	if !l.dirs[p] {
 		return nil, fs.ErrNotExist
 	}
+	l = children
 	set := map[string]bool{}
-	for name := range f.files {
+	for name := range l.files {
 		if path.Dir(name) == p {
 			set[path.Base(name)] = true
 		}
 	}
-	for d := range f.dirs {
+	for d := range l.dirs {
 		if d != p && path.Dir(d) == p {
 			set[path.Base(d)] = true
 		}

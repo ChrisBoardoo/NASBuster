@@ -44,6 +44,7 @@ const LEXICON = [
   'pool.errors',
   'pool.space',
   'system.space',
+  'share.withheld',
   'power.under_voltage_now',
   'power.under_voltage_occurred',
   'temperature.hot',

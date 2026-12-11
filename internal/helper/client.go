@@ -94,6 +94,12 @@ func WithActor(ctx context.Context, actor string) context.Context {
 	return context.WithValue(ctx, actorKey{}, actor)
 }
 
+// ActorOf returns the user a context was tagged with by WithActor, "" if none.
+func ActorOf(ctx context.Context) string {
+	a, _ := ctx.Value(actorKey{}).(string)
+	return a
+}
+
 func newRequest(ctx context.Context, op string, args any, fallbackActor string) (Request, error) {
 	req := Request{Op: op, Actor: fallbackActor}
 	if a, ok := ctx.Value(actorKey{}).(string); ok && a != "" {

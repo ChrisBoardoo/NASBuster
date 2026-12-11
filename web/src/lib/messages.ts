@@ -97,6 +97,29 @@ function errorOptions(
         options.found = has(`wipe.fs.${params.found}`) ? td(`wipe.fs.${params.found}`) : describeFound(params.found, td, has)
       }
       break
+    case 'system.busy':
+      // What an update or a restart would cut: a task, an operation on a pool, a rebuilding array, dpkg.
+      if (Array.isArray(params.jobs) && params.jobs.length > 0) {
+        options.context = 'jobs'
+        options.jobs = params.jobs.map((job) => describeJob(String(job), td, has)).join(', ')
+      } else if (Array.isArray(params.pools) && params.pools.length > 0) {
+        options.context = 'pools'
+        options.pools = params.pools.map(String).join(', ')
+      } else if (Array.isArray(params.ops) && params.ops.length > 0) {
+        // A change asked in another tab or by another admin (R33).
+        options.context = 'ops'
+        options.ops = params.ops.map((op) => describeOp(String(op), td, has)).join(', ')
+      } else if (Array.isArray(params.arrays) && params.arrays.length > 0) {
+        options.context = 'arrays'
+        options.arrays = params.arrays.map(String).join(', ')
+      } else if (params.dpkg === true) {
+        options.context = 'dpkg'
+      }
+      break
+    case 'apps.engine_start_failed':
+      // No state at all: systemd did not answer, and Docker may be starting.
+      if (params.state === '') options.context = 'unknown'
+      break
     case 'storage.cannot_reassemble':
       // Why not (ADR-0032): not_broken, missing_disks, roles, events_gap.
       if (typeof params.reason === 'string' && REASSEMBLE_REASONS.includes(params.reason)) options.context = params.reason
@@ -127,6 +150,19 @@ function describeFound(found: string, td: Translate, has: (key: string) => boole
   if (has(key)) return td(key)
   if (found === 'gpt' || found === 'dos') return td('disks.found.table', { type: found.toUpperCase() })
   return td('disks.found.signature', { type: found })
+}
+
+/** A task's unit name ("app-portainer", "replace-tank") in plain words; the name itself when unknown. */
+function describeOp(op: string, td: Translate, has: (key: string) => boolean): string {
+  const key = `updates.ops.${op.replace(/\./g, '_')}`
+  return has(key) ? td(key) : op
+}
+
+function describeJob(job: string, td: Translate, has: (key: string) => boolean): string {
+  const cut = job.indexOf('-')
+  const kind = cut < 0 ? job : job.slice(0, cut)
+  const key = `updates.jobs.${kind}`
+  return has(key) ? td(key, { name: cut < 0 ? '' : job.slice(cut + 1) }) : job
 }
 
 export function errorCode(error: unknown): string | null {

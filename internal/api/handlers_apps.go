@@ -137,6 +137,47 @@ func (s *Server) handleEngineInstall(w http.ResponseWriter, r *http.Request, use
 	writeJSON(w, http.StatusAccepted, map[string]bool{"started": true})
 }
 
+// handleEngineStart starts a Docker that is installed and does not run: after
+// a repair that brought its pool back, nothing else does. The helper refuses
+// unless the pool that holds Docker's data is mounted. A start that is not
+// over yet is an answer ("activating": systemd goes on with it); a Docker
+// that did not start is an error, and both are in the audit log.
+func (s *Server) handleEngineStart(w http.ResponseWriter, r *http.Request, user store.User) {
+	ctx, cancel := s.appsCtx(r, user, 2*time.Minute)
+	defer cancel()
+	var res helper.EngineStartResult
+	if err := s.d.Helper.Call(ctx, helper.OpEngineStart, nil, &res); err != nil {
+		s.helperError(w, r, user, "apps.engine_start", err)
+		return
+	}
+	switch {
+	case res.Active:
+		s.audit(r, user.Username, "apps.engine_start", res.Pool, "ok", "")
+	case res.State == "activating":
+		s.audit(r, user.Username, "apps.engine_start", res.Pool, "ok", "still starting")
+	case res.Result == helper.ResultStartLimit:
+		// systemd refused the start: too many within the unit's interval
+		// (3 a minute on Debian). Nothing is wrong with Docker; later works.
+		s.audit(r, user.Username, "apps.engine_start", res.Pool, "error", "docker.service: "+res.State+" ("+res.Result+")")
+		writeError(w, http.StatusConflict, "apps.engine_start_limit", "Docker was started too often: systemd refuses another start for now", map[string]any{"state": res.State, "result": res.Result})
+		return
+	default:
+		// "failed", "inactive": not started. No word at all: systemd did not
+		// answer, and nobody knows (the page says so, from the empty state).
+		detail := "docker.service: " + res.State
+		if res.State == "" {
+			detail = "docker.service: no answer from systemd"
+		}
+		if res.Result != "" && res.Result != "success" { // "success" tells nothing
+			detail += " (" + res.Result + ")"
+		}
+		s.audit(r, user.Username, "apps.engine_start", res.Pool, "error", detail)
+		writeError(w, http.StatusBadGateway, "apps.engine_start_failed", "Docker did not start", map[string]any{"state": res.State, "result": res.Result})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"start": res})
+}
+
 func (s *Server) handleCatalog(w http.ResponseWriter, _ *http.Request, _ store.User) {
 	writeJSON(w, http.StatusOK, map[string]any{"templates": apps.Catalog()})
 }

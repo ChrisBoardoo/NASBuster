@@ -102,12 +102,15 @@ func (s *Scheduler) evaluateAlerts(ctx context.Context, state *State, r *Report)
 		}
 	}
 
+	withheld := s.sharesBack(ctx, state, poolInputs, r)
+
 	active, err := s.Store.ActiveAlerts(ctx)
 	if err != nil {
 		r.Errors = append(r.Errors, err.Error())
 		return
 	}
 	holding := alerts.Evaluate(poolInputs, checks, smartInputs)
+	holding = append(holding, alerts.EvaluateShares(withheld)...)
 	// Space (ADR-0034): the mounted pools, as the user counts them, and the
 	// system disk. The active alerts give the hysteresis.
 	var space []alerts.SpaceInput

@@ -4,15 +4,15 @@
 // Compose projects managed elsewhere.
 // GET /api/v1/apps is polled every 5 s while visible, every 2 s while a deployment runs.
 import { FileCode, RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link } from 'wouter'
 import { getApps, getCatalog, getPools } from '../api/endpoints'
 import type { App, AppsResponse } from '../api/types'
 import { useApi } from '../api/useApi'
 import { usePolling } from '../api/usePolling'
 import { AppRow } from '../components/apps/AppRow'
 import { Catalog } from '../components/apps/Catalog'
+import { EngineDown } from '../components/apps/EngineDown'
 import { EngineRemove } from '../components/apps/EngineRemove'
 import { EngineSetup } from '../components/apps/EngineSetup'
 import { CustomApp } from '../components/apps/NewApp'
@@ -24,7 +24,7 @@ import { InlineLoading } from '../components/Loading'
 import { Notice } from '../components/Notice'
 import { Container, PageHeader, SectionTitle } from '../components/Typography'
 import { appAnchorId, isRunning } from '../lib/apps'
-import { APPS_POLL_MS, JOB_POLL_MS } from '../lib/constants'
+import { APPS_POLL_MS, ENGINE_START_WAIT_MS, JOB_POLL_MS } from '../lib/constants'
 import { useDocumentTitle, useHashScroll } from '../lib/hooks'
 import { useErrorMessage } from '../lib/messages'
 
@@ -44,7 +44,33 @@ export default function Apps() {
   const [notice, setNotice] = useState<string | null>(null)
 
   const data = apps.data
-  useEffect(() => setFast(anyJobRunning(data)), [data])
+  // Docker asked to start and not up yet: poll fast until it shows. If it never does, the
+  // notice goes back to offering the start.
+  const [starting, setStarting] = useState(false)
+  useEffect(() => {
+    if (!starting) return
+    const id = window.setTimeout(() => setStarting(false), ENGINE_START_WAIT_MS)
+    return () => window.clearTimeout(id)
+  }, [starting])
+  useEffect(() => setFast(anyJobRunning(data) || starting), [data, starting])
+  // "Start Docker" leaves the page when Docker runs: the focus goes to the notice that says so.
+  const noticeRef = useRef<HTMLDivElement>(null)
+  const [announced, setAnnounced] = useState(0)
+  useEffect(() => {
+    if (announced > 0) noticeRef.current?.focus()
+  }, [announced])
+  // A slow start got there: say so where the "still starting" notice was.
+  const engineActive = data?.engine.active === true
+  useEffect(() => {
+    if (!engineActive || !starting) return
+    setStarting(false)
+    setNotice(t('apps.engine.started'))
+    setAnnounced((n) => n + 1)
+  }, [engineActive, starting, t])
+  // Docker stopped again later: "Docker is running" no longer holds.
+  useEffect(() => {
+    if (!engineActive) setNotice((current) => (current === t('apps.engine.started') ? null : current))
+  }, [engineActive, t])
 
   const { refresh } = apps
   const reloadPools = pools.reload
@@ -104,9 +130,9 @@ export default function Apps() {
       ) : (
         <>
           {notice && (
-            <Notice status="ok" className="mb-10">
-              {notice}
-            </Notice>
+            <div ref={noticeRef} tabIndex={-1} className="mb-10">
+              <Notice status="ok">{notice}</Notice>
+            </div>
           )}
 
           {engine && !engine.installed && (
@@ -130,22 +156,20 @@ export default function Apps() {
                 : t('apps.engine.summaryNoPool', { version: engine.version || '?' })}
             </p>
           )}
-          {engine?.installed && !engine.active && (
-            <Notice
-              status="warn"
+          {/* Whether the start can be offered depends on the pools: not before they are read. */}
+          {engine?.installed && !engine.active && !(pools.loading && !pools.data) && (
+            <EngineDown
+              engine={engine}
+              pools={poolList}
+              starting={starting}
               className="mb-10"
-              title={t('apps.engine.downTitle')}
-              actions={
-                <Link
-                  href="/storage"
-                  className="inline-flex min-h-11 items-center text-foreground underline decoration-border-hover underline-offset-4 hover:decoration-accent"
-                >
-                  {t('nav.storage')}
-                </Link>
-              }
-            >
-              {engine.pool ? t('apps.engine.downBody', { pool: engine.pool }) : t('apps.engine.downBodyNoPool')}
-            </Notice>
+              onStarted={(running) => {
+                setNotice(running ? t('apps.engine.started') : null)
+                setStarting(!running)
+                if (running) setAnnounced((n) => n + 1)
+                refreshAll()
+              }}
+            />
           )}
 
           {(engine?.installed || data.apps.length > 0) && (
@@ -201,7 +225,11 @@ export default function Apps() {
           <section aria-labelledby="apps-catalog" className="mt-20 flex flex-col gap-6">
             <SectionTitle id="apps-catalog" title={t('apps.catalog.title')} />
             <p className="max-w-2xl text-muted-foreground">
-              {ready ? t('apps.catalog.intro') : t('apps.catalog.needsDocker')}
+              {ready
+                ? t('apps.catalog.intro')
+                : engine?.installed
+                  ? t('apps.catalog.dockerStopped')
+                  : t('apps.catalog.needsDocker')}
             </p>
             {catalog.loading && !catalog.data ? (
               <InlineLoading />

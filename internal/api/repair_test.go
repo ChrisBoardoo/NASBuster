@@ -190,9 +190,21 @@ func TestPoolMissingDiskReplaceFlow(t *testing.T) {
 	if c := errCode(t, e, "POST", "/api/v1/storage/pools/tank/replace", replace(demoSDA, demoSDD), http.StatusConflict); c != "storage.pool_busy" {
 		t.Fatalf("second replace while rebuilding: %s", c)
 	}
+	// An update would cut the rebuild: refused while its unit runs, as on a
+	// real system, where `btrfs replace start -B` holds it (R32).
+	updateRefusedFor := func(job string) {
+		t.Helper()
+		var out struct{ Error apiError }
+		e.do("POST", "/api/v1/system/update", map[string]string{"action": "system"}, http.StatusConflict, &out)
+		if jobs, _ := out.Error.Params["jobs"].([]any); out.Error.Code != "system.busy" || len(jobs) != 1 || jobs[0] != job {
+			t.Fatalf("update during %s: %+v", job, out.Error)
+		}
+	}
+	e.advance(time.Minute)
+	updateRefusedFor("replace-tank")
 
 	// The rebuild ends; the single chunks still need a convert balance.
-	e.advance(2 * time.Minute)
+	e.advance(time.Minute)
 	st = e.pool("tank").Status
 	if st.Replace.State != "finished" || st.MissingDevices != 0 || !st.MixedProfiles || st.Health != storage.HealthDegraded {
 		t.Fatalf("after replace = %+v replace=%+v", st, st.Replace)
@@ -210,6 +222,7 @@ func TestPoolMissingDiskReplaceFlow(t *testing.T) {
 	if st = e.pool("tank").Status; st.Balance == nil || st.Balance.State != "running" {
 		t.Fatalf("balance = %+v", st.Balance)
 	}
+	updateRefusedFor("balance-tank")
 	e.advance(time.Minute)
 	if st = e.pool("tank").Status; st.Health != storage.HealthOK || st.MixedProfiles || st.Balance != nil {
 		t.Fatalf("after restore = %+v", st)

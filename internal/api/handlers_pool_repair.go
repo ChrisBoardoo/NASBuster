@@ -29,6 +29,19 @@ func repairCtx(r *http.Request, user store.User) (context.Context, context.Cance
 	return context.WithTimeout(ctx, 3*time.Minute)
 }
 
+// remountTimeout is the API's wait for a repair that remounts a pool: above
+// what the helper may take when every step goes to its limit. Shorter, the
+// API answered 502 to a repair that worked, and the services that did not
+// come back with the pool were never named.
+const remountTimeout = helper.RemountBudget + time.Minute
+
+// remountCtx is repairCtx for the repairs that remount a pool: mounting it in
+// degraded mode, taking a disk back, reassembling its array.
+func remountCtx(r *http.Request, user store.User) (context.Context, context.CancelFunc) {
+	ctx := helper.WithActor(context.WithoutCancel(r.Context()), user.Username)
+	return context.WithTimeout(ctx, remountTimeout)
+}
+
 func (s *Server) handleMountDegraded(w http.ResponseWriter, r *http.Request, user store.User) {
 	p, ok := s.lookupPool(w, r)
 	if !ok {
@@ -40,10 +53,11 @@ func (s *Server) handleMountDegraded(w http.ResponseWriter, r *http.Request, use
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := repairCtx(r, user)
+	ctx, cancel := remountCtx(r, user)
 	defer cancel()
 	before := s.d.Now()
-	if err := s.d.Helper.Call(ctx, helper.OpPoolMountDegraded, helper.PoolConfirmArgs{Name: p.Name, Confirm: body.Confirm}, nil); err != nil {
+	var res helper.PoolMountResult
+	if err := s.d.Helper.Call(ctx, helper.OpPoolMountDegraded, helper.PoolConfirmArgs{Name: p.Name, Confirm: body.Confirm}, &res); err != nil {
 		s.helperError(w, r, user, "pool.mount_degraded", err)
 		return
 	}
@@ -51,8 +65,26 @@ func (s *Server) handleMountDegraded(w http.ResponseWriter, r *http.Request, use
 	if err := resync.Mark(ctx, s.d.Store, p.Name, before); err != nil {
 		s.d.Logger.Warn("resync mark", "pool", p.Name, "err", err)
 	}
-	s.audit(r, user.Username, "pool.mount_degraded", p.Name, "ok", "")
-	writeJSON(w, http.StatusOK, map[string]any{"pool": s.poolWithStatus(ctx, p)})
+	res.Stopped = named(res.Stopped)
+	s.audit(r, user.Username, "pool.mount_degraded", p.Name, "ok", notRunning(res.Stopped))
+	writeJSON(w, http.StatusOK, map[string]any{"mount": res, "pool": s.poolWithStatus(ctx, p)})
+}
+
+// named makes a list of service names an array in JSON, never null.
+func named(services []string) []string {
+	if services == nil {
+		return []string{}
+	}
+	return services
+}
+
+// notRunning is the audit detail of a repair that brought the pool back while
+// services that need it do not run.
+func notRunning(services []string) string {
+	if len(services) == 0 {
+		return ""
+	}
+	return "not running: " + strings.Join(services, " ")
 }
 
 func (s *Server) handleReplaceDisk(w http.ResponseWriter, r *http.Request, user store.User) {
@@ -140,17 +172,27 @@ func (s *Server) handleClearErrors(w http.ResponseWriter, r *http.Request, user 
 // The route does not exist outside demo mode.
 func (s *Server) handleDemoFault(w http.ResponseWriter, r *http.Request, user store.User) {
 	var body struct {
-		Kind string `json:"kind"` // unplug, replug, errors, foreign, usbkey, residual
+		Kind string `json:"kind"` // unplug, unplugoff, replug, errors, foreign, usbkey, residual; slowdocker, faildocker, stopdocker; newupdate, cutupdate, failcheck, lockupdate, removeupdate
 		Disk string `json:"disk"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if !slices.Contains([]string{"unplug", "replug", "errors", "foreign", "usbkey", "residual"}, body.Kind) || !validate.DiskID(body.Disk) {
-		writeError(w, http.StatusBadRequest, "validation.fault", "kind must be unplug, replug, errors, foreign, usbkey or residual, with a disk id", nil)
+	// Three are about Docker, not a disk: its next start is slow, or fails, or it stops.
+	onDisk := slices.Contains([]string{"unplug", "unplugoff", "replug", "errors", "foreign", "usbkey", "residual"}, body.Kind) && validate.DiskID(body.Disk)
+	onDocker := slices.Contains([]string{"slowdocker", "faildocker", "stopdocker"}, body.Kind) && body.Disk == ""
+	// Three are about updates: a new version is published, dpkg was cut, the
+	// next search reaches no source.
+	onUpdates := slices.Contains([]string{"newupdate", "cutupdate", "failcheck", "lockupdate", "removeupdate"}, body.Kind) && body.Disk == ""
+	if !onDisk && !onDocker && !onUpdates {
+		writeError(w, http.StatusBadRequest, "validation.fault", "kind must be unplug, unplugoff, replug, errors, foreign, usbkey or residual, with a disk id, or slowdocker, faildocker, stopdocker, newupdate, cutupdate, failcheck, lockupdate or removeupdate without one", nil)
 		return
 	}
 	if err := s.d.DemoFault(body.Kind, body.Disk); err != nil {
+		if onDocker { // the only refusal of a fault about Docker: there is none to break
+			writeError(w, http.StatusConflict, helper.CodeEngineMissing, "Docker is not installed", nil)
+			return
+		}
 		writeError(w, http.StatusNotFound, "storage.disk_not_found", err.Error(), nil)
 		return
 	}
@@ -262,7 +304,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, user store
 			shareNames = append(shareNames, sh.Name)
 		}
 	}
-	ctx, cancel := repairCtx(r, user)
+	ctx, cancel := remountCtx(r, user)
 	defer cancel()
 	// Taken before the call: the resync scrub it starts must clear the mark.
 	before := s.d.Now()
@@ -277,7 +319,8 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, user store
 		s.helperError(w, r, user, "pool.resume", err)
 		return
 	}
-	s.audit(r, user.Username, "pool.resume", p.Name, "ok", "")
+	res.Stopped = named(res.Stopped)
+	s.audit(r, user.Username, "pool.resume", p.Name, "ok", notRunning(res.Stopped))
 	writeJSON(w, http.StatusAccepted, map[string]any{"resume": res, "pool": s.poolWithStatus(ctx, p)})
 }
 
@@ -306,8 +349,7 @@ func (s *Server) handleReassemble(w http.ResponseWriter, r *http.Request, user s
 			shareNames = append(shareNames, sh.Name)
 		}
 	}
-	// The unmount, the assembly and the mount may each wait 2 minutes.
-	ctx, cancel := context.WithTimeout(helper.WithActor(context.WithoutCancel(r.Context()), user.Username), 8*time.Minute)
+	ctx, cancel := remountCtx(r, user)
 	defer cancel()
 	// Seen before acting: a pool beyond its tolerance owes a parity repair,
 	// then a scrub (the scheduler runs them). Recorded before anything is
@@ -328,7 +370,12 @@ func (s *Server) handleReassemble(w http.ResponseWriter, r *http.Request, user s
 		s.helperError(w, r, user, "pool.reassemble", err)
 		return
 	}
-	s.audit(r, user.Username, "pool.reassemble", p.Name, "ok", strings.Join(res.Members, " "))
+	res.Stopped = named(res.Stopped)
+	detail := strings.Join(res.Members, " ")
+	if down := notRunning(res.Stopped); down != "" {
+		detail += "; " + down
+	}
+	s.audit(r, user.Username, "pool.reassemble", p.Name, "ok", detail)
 	writeJSON(w, http.StatusAccepted, map[string]any{"reassemble": res, "pool": s.poolWithStatus(ctx, p)})
 }
 

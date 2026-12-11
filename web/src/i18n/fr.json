@@ -764,7 +764,12 @@
       },
       "system": {
         "identity": "Changement du nom et du fuseau horaire",
-        "certificate_renew": "A renouvelé le certificat HTTPS"
+        "certificate_renew": "A renouvelé le certificat HTTPS",
+        "update_check": "Recherche de mises à jour",
+        "update_start": "Mise à jour lancée",
+        "update": "Mise à jour",
+        "update_available": "Une nouvelle version de NasBuster est disponible",
+        "reboot": "Redémarrage du NAS"
       },
       "disk": {
         "smart": "Lecture de la santé SMART",
@@ -855,6 +860,7 @@
     "detail": {
       "automatic": "automatique",
       "unplug": "débranché",
+      "unplugoff": "débranché NAS éteint",
       "replug": "rebranché",
       "errors": "erreurs d'écriture",
       "destroyed": "détruit, disques effacés",
@@ -953,7 +959,9 @@
       "switch": "« Mot de passe oublié ? » sur l'écran de connexion",
       "on": "Activé : le compte du Pi (groupe sudo) peut choisir un nouveau mot de passe admin depuis l'écran de connexion. Tu reçois une notification à chaque fois.",
       "off": "Coupé : seule la commande sur le Pi lui-même peut choisir un nouveau mot de passe admin."
-    }
+    },
+    "updatesTitle": "Mises à jour",
+    "updatesHint": "NasBuster cherche les mises à jour une fois par jour et te prévient quand une nouvelle version sort. Rien n'est installé sans toi."
   },
   "notFound": {
     "eyebrow": "404",
@@ -1031,7 +1039,8 @@
       "app_name": "Nom d'appli invalide : lettres minuscules, chiffres et tirets, en commençant par une lettre, 30 caractères au plus.",
       "time_machine": "Taille maximale Time Machine invalide (un nombre entier de Gio, seulement avec Time Machine activé).",
       "tail": "Nombre de lignes de journal invalide.",
-      "recycle": "La corbeille garde les fichiers supprimés de 1 à 365 jours."
+      "recycle": "La corbeille garde les fichiers supprimés de 1 à 365 jours.",
+      "action": "Action de mise à jour inconnue."
     },
     "helper": {
       "unavailable": "L'assistant système (nbhelper) ne tourne pas, et cette action en a besoin.",
@@ -1047,6 +1056,7 @@
       "pool_exists": "Un pool porte déjà ce nom. Choisis-en un autre.",
       "pool_not_found": "Ce pool n'existe plus.",
       "pool_not_mounted": "Le pool n'est pas monté. Monte-le d'abord (en mode dégradé si un disque manque).",
+      "pool_starting": "Le système démarre ce pool sans son disque manquant, dans quelques secondes. Attends un instant : la page se met à jour toute seule.",
       "disk_not_available_found": "{{disk}} n'est pas vierge : la dernière vérification avant écriture y a trouvé {{found}}. Actualise la liste et choisis à nouveau.",
       "disk_residual": "{{disk}} semble vierge, mais {{found}} y est encore caché : un autre outil n'a retiré que sa table de partitions. NasBuster s'est arrêté avant de formater, pour que rien ne soit perdu par erreur.",
       "disk_too_small_required": "Ce disque est trop petit : il faut au moins {{requiredBytes}}.",
@@ -1075,7 +1085,7 @@
       "cannot_reassemble_missing_disks": "Tous les disques de ce pool ne sont pas encore revenus. Rebranche-les tous, puis réessaie.",
       "cannot_reassemble_roles": "Les disques ne s'accordent pas sur leurs places dans l'array (un disque étranger, ou un ancien membre ?) : NasBuster ne force rien.",
       "cannot_reassemble_events_gap": "Un disque est trop en retard sur les autres pour être forcé sans risque : le pool demande une récupération manuelle.",
-      "cannot_reassemble_changed": "Les disques ont bougé pendant le réassemblage (un disque rebranché ?). Rien n'a été forcé : vérifie qu'ils sont tous branchés, puis réessaie."
+      "cannot_reassemble_changed": "Les disques ont bougé pendant que NasBuster travaillait sur ce pool (un disque rebranché ?). Rien n'a été forcé : vérifie quels disques sont branchés, puis réessaie."
     },
     "internal": {
       "error": "Le NAS a rencontré une erreur interne. Le détail est dans le journal du service."
@@ -1100,6 +1110,11 @@
       "compose_invalid": "Docker Compose a refusé ce fichier :",
       "engine_missing": "Docker n'est pas installé ou il est arrêté.",
       "engine_installed": "Docker est déjà installé.",
+      "engine_start_failed": "Docker n'a pas démarré. Réessaie dans un instant ; s'il échoue encore, redémarre le NAS.",
+      "engine_start_failed_unknown": "NasBuster a demandé à Docker de démarrer, mais le système n'a pas dit s'il l'a fait. Regarde à nouveau cette page dans un instant avant de réessayer.",
+      "engine_start_limit": "Docker a été démarré trop de fois en une minute, et le système refuse un nouvel essai pour l'instant. Rien n'est cassé : attends une minute, puis réessaie.",
+      "engine_no_pool": "Docker n'a pas été configuré par NasBuster : ses données ne sont pas sur un pool, donc NasBuster ne le démarre pas.",
+      "engine_untied": "Docker n'est plus lié au pool {{pool}}, qui garde ses données (son réglage systemd a été retiré ou modifié). NasBuster ne le démarre pas : sans ce lien, Docker ne s'arrêterait pas avec le pool, et pourrait écrire sur la carte SD.",
       "job_running": "Un déploiement ou une installation est déjà en cours : attends qu'il se termine.",
       "exists": "Une appli porte déjà ce nom.",
       "not_found": "Cette appli n'existe pas (ou plus).",
@@ -1117,6 +1132,17 @@
     },
     "import": {
       "not_mounted": "Le disque n'est plus ouvert : reviens en arrière et ouvre-le à nouveau."
+    },
+    "system": {
+      "busy": "Quelque chose est en cours, qu'une mise à jour ou un redémarrage couperait. Réessaie quand c'est fini.",
+      "busy_jobs": "Une autre tâche est en cours : {{jobs}}. Une mise à jour ou un redémarrage la couperait : réessaie quand elle est finie.",
+      "busy_pools": "Une opération sur le pool {{pools}} est en cours. Une mise à jour ou un redémarrage la couperait : réessaie quand elle est finie.",
+      "busy_arrays": "Un pool à parité se reconstruit ou se répare ({{arrays}}). Un redémarrage le ferait repartir de zéro : attends la fin.",
+      "busy_dpkg": "Un autre outil de paquets travaille (apt ou dpkg). Réessaie quand il a fini.",
+      "busy_ops": "En cours : {{ops}}. Une mise à jour ou un redémarrage la couperait : réessaie quand elle est finie.",
+      "updating": "Une mise à jour est en cours d'installation. Tu pourras lancer ceci quand elle sera terminée : Réglages, Mises à jour montre où elle en est.",
+      "update_interrupted": "Une installation a été interrompue : termine-la d'abord, avec le bouton de cette page.",
+      "update_nothing": "Il n'y a rien à faire : c'est déjà à jour."
     }
   },
   "layouts": {
@@ -1578,6 +1604,13 @@
           "what": "Des données ont été abîmées en chemin entre le disque et le Pi, puis renvoyées : le disque lui-même va en général bien.",
           "todo": "Change le câble ou le boîtier USB, ou branche le disque sur un autre port."
         }
+      },
+      "share": {
+        "withheld": {
+          "name": "Partage non servi",
+          "what": "Samba a laissé un partage de côté : son pool n'était pas monté, et son dossier existait quand même (sur la carte SD), ou un autre système de fichiers était monté à la place du pool. Le servir aurait montré ce dossier au lieu de tes données.",
+          "todo": "Remonte le pool. Le partage revient dans les 5 minutes, et l'alerte s'arrête."
+        }
       }
     }
   },
@@ -1697,6 +1730,12 @@
           "title": "La carte SD du NAS est remplie à plus de {{threshold}} % : il reste {{free}}.",
           "action": "Cherche ce qui grossit dessus (un journal, un téléchargement au mauvais endroit). Une carte SD pleine peut empêcher le NAS de démarrer."
         }
+      },
+      "share": {
+        "withheld": {
+          "title": "Le partage {{share}} n'est pas servi : le pool {{pool}} n'est pas monté à sa place.",
+          "action": "Remonte le pool (page Stockage). Quelque chose occupe sa place : un dossier écrit sur la carte SD pendant son absence, ou un autre disque monté là. Une fois le pool monté, le partage revient seul dans les 5 minutes."
+        }
       }
     }
   },
@@ -1800,6 +1839,10 @@
       "failingCount_one": "Défaillant : {{formatted}} erreur",
       "failingCount_other": "Défaillant : {{formatted}} erreurs"
     },
+    "starting": {
+      "title": "Un disque manque : le système démarre le pool sans lui.",
+      "body": "Environ 30 secondes après le démarrage, le système démarre seul un pool à parité auquel il manque un disque. Rien à cliquer : cette page se met à jour une fois le pool monté. Tes fichiers sont là, mais le pool n'a plus de marge tant que le disque n'est pas revenu ou remplacé."
+    },
     "missing": {
       "title": "Un disque manque : le pool n'a pas démarré.",
       "body": "C'est voulu, pour protéger tes données : démarrer sans lui pourrait faire diverger les deux copies. Tes fichiers sont toujours sur l'autre disque.",
@@ -1811,7 +1854,7 @@
     },
     "degraded": {
       "title": "Monter en mode dégradé",
-      "what": "Le pool démarre sans le disque manquant : tu retrouves tes fichiers et tu peux remplacer le disque.",
+      "what": "Le pool démarre sans le disque manquant : tu retrouves tes fichiers et tu peux remplacer le disque. Ce qui a besoin de ce pool démarre avec lui : Docker et tes applications, si leurs données sont dessus.",
       "onlyIf": "Seulement si tu es sûr que ce disque est perdu",
       "risk": "Mort, égaré, ou son remplaçant est dans ta main. Si un disque USB va et vient, monter chaque côté en mode dégradé laisserait deux copies qui ne sont plus d'accord, et des modifications seraient perdues.",
       "mount": "Monter en mode dégradé",
@@ -1865,6 +1908,9 @@
       "now": "Reprendre le disque",
       "confirm": "Reprendre maintenant",
       "working": "Reprise…",
+      "failedTitle": "Le disque n'a pas pu être repris.",
+      "stoppedServices_one": "Arrêté pour le remontage, et toujours arrêté : {{services}}. Il a besoin de ce pool et redémarre avec lui. Si Docker reste arrêté une fois le pool revenu, démarre-le depuis Applications.",
+      "stoppedServices_other": "Arrêtés pour le remontage, et toujours arrêtés : {{services}}. Ils ont besoin de ce pool et redémarrent avec lui. Si Docker reste arrêté une fois le pool revenu, démarre-le depuis Applications.",
       "bodyMd": "Tant qu'il n'est pas remis dans l'array, le pool n'a plus de filet de sécurité. Le reprendre ne recopie que ce qui a changé pendant son absence (le bitmap de l'array) : quelques secondes, pas des heures. Rien n'est démonté, aucune connexion n'est coupée."
     },
     "resync": {
@@ -1899,8 +1945,14 @@
       "leftOutTitle_other": "Le pool est réassemblé, mais {{count}} disques sont restés dehors.",
       "leftOutBody": "Le pool tourne sans lui, sans filet de sécurité. Cette page dit maintenant quoi faire : le reprendre, ou le remplacer. Ne débranche rien en attendant.",
       "failedTitle": "Le réassemblage a échoué.",
-      "stoppedServices_one": "Arrêté pour le réassemblage, et toujours arrêté : {{services}}. Il a besoin de ce pool : une fois le pool revenu, redémarre le NAS pour le relancer.",
-      "stoppedServices_other": "Arrêtés pour le réassemblage, et toujours arrêtés : {{services}}. Ils ont besoin de ce pool : une fois le pool revenu, redémarre le NAS pour les relancer."
+      "stoppedServices_one": "Arrêté pour le réassemblage, et toujours arrêté : {{services}}. Il a besoin de ce pool et redémarre avec lui. Si Docker reste arrêté une fois le pool revenu, démarre-le depuis Applications.",
+      "stoppedServices_other": "Arrêtés pour le réassemblage, et toujours arrêtés : {{services}}. Ils ont besoin de ce pool et redémarrent avec lui. Si Docker reste arrêté une fois le pool revenu, démarre-le depuis Applications."
+    },
+    "services": {
+      "title_one": "Le pool est revenu, mais un service qui en a besoin ne tourne pas.",
+      "title_other": "Le pool est revenu, mais {{count}} services qui en ont besoin ne tournent pas.",
+      "body_one": "Tes fichiers sont accessibles. Le service est peut-être seulement lent à démarrer : Applications affiche Docker dès qu'il tourne. Si Docker est toujours arrêté dans quelques minutes, démarre-le depuis Applications.",
+      "body_other": "Tes fichiers sont accessibles. Ces services sont peut-être seulement lents à démarrer : Applications affiche Docker dès qu'il tourne. Si Docker est toujours arrêté dans quelques minutes, démarre-le depuis Applications."
     },
     "outOfService": {
       "missing_disks": {
@@ -2008,18 +2060,28 @@
     "title": "Démo uniquement · Simuler une panne",
     "body": "Rien de réel ne se passe : ces boutons jouent les événements qu'un vrai NAS verrait, pour essayer chaque écran de réparation.",
     "unplug": "Débrancher",
+    "unplugoff": "Débrancher NAS éteint",
     "replug": "Rebrancher",
     "errors": "Erreurs d'écriture",
     "unpluggedDisk": "Disque débranché",
     "done": {
       "unplug": "Disque {{disk}} débranché.",
+      "unplugoff": "Disque {{disk}} retiré NAS éteint, puis NAS redémarré. Un pool à parité attend environ 30 secondes, puis le système le démarre sans ce disque.",
       "replug": "Disque {{disk}} rebranché.",
       "errors": "Erreurs d'écriture injectées sur {{disk}}.",
       "foreign": "Le disque {{disk}} appartient maintenant à un ancien pool « oldnas ». Il en faut deux pour pouvoir l'importer.",
-      "usbkey": "Le disque {{disk}} est maintenant une clé USB exFAT « USB-KEY » avec DCIM, Documents et Music."
+      "usbkey": "Le disque {{disk}} est maintenant une clé USB exFAT « USB-KEY » avec DCIM, Documents et Music.",
+      "slowdocker": "Le prochain démarrage de Docker sera lent : la réparation qui le relance dira qu'il ne tourne pas encore.",
+      "faildocker": "Le prochain démarrage de Docker échouera.",
+      "stopdocker": "Docker est arrêté, son pool toujours monté : Applications propose de le démarrer."
     },
     "foreign": "Rendre étranger",
-    "usbkey": "En faire une clé USB"
+    "usbkey": "En faire une clé USB",
+    "docker": "Docker",
+    "dockerHint": "Ne compte qu'une fois Docker installé, avec ses données sur un pool.",
+    "slowdocker": "Prochain démarrage lent",
+    "faildocker": "Prochain démarrage en échec",
+    "stopdocker": "Arrêter Docker"
   },
   "apps": {
     "eyebrow": "Applications",
@@ -2077,12 +2139,20 @@
       "summaryNoPool": "Docker {{version}} · non configuré par NasBuster",
       "downTitle": "Docker est installé mais arrêté.",
       "downBody": "Il garde ses données sur {{pool}} et ne démarre qu'une fois ce pool monté. Vérifie le pool dans Stockage.",
-      "downBodyNoPool": "Redémarre le NAS. S'il reste arrêté, vérifie son pool dans Stockage."
+      "downBodyMounted": "Il garde ses données sur {{pool}}, et ce pool est monté : tu peux le démarrer. Après une réparation du pool, Docker ne repart pas toujours seul.",
+      "start": "Démarrer Docker",
+      "starting": "Démarrage…",
+      "started": "Docker tourne.",
+      "stillStartingTitle": "Docker démarre encore.",
+      "stillStartingBody": "Il relance ses conteneurs. Cette page l'affiche dès qu'il tourne.",
+      "downBodyNoPool": "Redémarre le NAS. S'il reste arrêté, vérifie son pool dans Stockage.",
+      "downBodySetup": "Il garde ses données sur {{pool}} et ne démarre qu'une fois ce pool monté. Tu peux continuer : le pool se vérifie dans Stockage, une fois la configuration finie."
     },
     "catalog": {
       "title": "Catalogue",
       "intro": "Des applis vérifiées pour NasBuster. Chacune tourne à partir d'un fichier compose que tu peux lire et modifier ensuite.",
       "needsDocker": "Installe d'abord Docker pour lancer ces applis.",
+      "dockerStopped": "Docker est arrêté : ces applis attendent qu'il tourne.",
       "webPage": "Page web sur le port {{port}} ({{scheme}})",
       "install": "Installer…",
       "installed": "Installée"
@@ -2470,5 +2540,125 @@
     "blinking_one": "Clignote encore {{count}} seconde : cherche le disque dont le voyant clignote.",
     "blinking_other": "Clignote encore {{count}} secondes : cherche le disque dont le voyant clignote.",
     "protected": "Ce disque est protégé (disque système, ou mode labo) : NasBuster n'y touche pas."
+  },
+  "updates": {
+    "installed": "Version installée",
+    "lastCheck": "Dernière recherche",
+    "never": "Jamais",
+    "check": "Rechercher des mises à jour",
+    "checking": "Recherche…",
+    "upToDate": "NasBuster est à jour.",
+    "availableTitle": "NasBuster {{version}} est disponible",
+    "notesLabel": "Les nouveautés de NasBuster {{version}}",
+    "notesFetching": "Récupération des notes de version…",
+    "notesFailed": "Les notes de version n'ont pas pu être récupérées. La mise à jour elle-même n'est pas concernée.",
+    "notesEmpty": "Cette version n'a pas de notes de version.",
+    "install": "Mettre à jour NasBuster",
+    "installConfirmBody": "NasBuster redémarre pendant la mise à jour : cette page disparaît environ une minute, puis revient toute seule. Les partages et les applis continuent de tourner.",
+    "confirm": "Mettre à jour maintenant",
+    "starting": "Démarrage…",
+    "systemTitle_one": "{{count}} paquet du système à mettre à jour",
+    "systemTitle_other": "{{count}} paquets du système à mettre à jour",
+    "systemBody": "Des paquets de Debian et de Raspberry Pi OS : correctifs de sécurité, noyau. Aucun paquet n'est jamais supprimé d'ici.",
+    "systemWithNasBuster": "NasBuster {{version}} est installé avec eux.",
+    "systemShow": "Afficher les paquets",
+    "systemNew": "nouveau",
+    "systemInstall": "Mettre à jour le système",
+    "systemConfirmBody": "Les services mis à jour redémarrent : les partages et les applis peuvent être coupés quelques secondes. Ne débranche pas le NAS pendant ce temps.",
+    "keptTitle_one": "{{count}} paquet attend une mise à jour complète",
+    "keptTitle_other": "{{count}} paquets attendent une mise à jour complète",
+    "keptBody": "Mettre à jour {{packages}} supprimerait {{blocking}}. NasBuster ne supprime jamais un paquet : en SSH, lance sudo apt full-upgrade et lis ce qu'il propose avant d'accepter.",
+    "keptBodyUnknown": "apt retient {{packages}}. En SSH, sudo apt full-upgrade dit pourquoi ; lis ce qu'il propose avant d'accepter.",
+    "interruptedTitle": "Une installation a été interrompue",
+    "interruptedBody": "Des paquets sont restés installés à moitié (une coupure de courant pendant une mise à jour ?). Rien d'autre ne peut être installé tant que ce n'est pas terminé.",
+    "finish": "Terminer l'installation",
+    "busy": "Un autre outil de paquets travaille sur le NAS (apt ou dpkg). Une mise à jour lancée maintenant l'attend, jusqu'à 10 minutes.",
+    "pendingTitle": {
+      "nasbuster": "Mise à jour de NasBuster…",
+      "system": "Mise à jour du système…",
+      "configure": "Fin de l'installation…"
+    },
+    "pendingBody": "Ne débranche pas le NAS. Tu peux quitter cette page : la mise à jour continue.",
+    "reconnecting": "NasBuster redémarre. Cette page se reconnecte toute seule.",
+    "logLabel": "Sortie de la mise à jour",
+    "done": {
+      "nasbuster": "NasBuster {{version}} est installé.",
+      "system": "Les paquets du système sont installés.",
+      "configure": "L'installation interrompue est terminée."
+    },
+    "reloading": "Cette page se recharge dans un instant pour charger la nouvelle version.",
+    "reload": "Recharger la page",
+    "failedTitle": "La mise à jour n'est pas allée au bout",
+    "failed": {
+      "locked": "Un autre outil de paquets a gardé le verrou pendant toute l'attente (10 minutes). Rien n'a été modifié : réessaie quand il a fini.",
+      "interrupted": "Une installation précédente a été interrompue. Termine-la avec le bouton de cette page, puis recommence.",
+      "removal": "apt voulait supprimer un paquet pour installer celui-ci, et NasBuster ne supprime jamais un paquet. Rien n'a été modifié. En SSH : sudo apt full-upgrade.",
+      "unknown": "apt s'est arrêté sur une erreur. Ses dernières lignes sont ci-dessous.",
+      "unread": "NasBuster n'a pas pu lire comment la mise à jour s'est terminée : ni apt ni le helper n'ont répondu pendant une demi-heure. Les versions de cette page sont relues à la prochaine recherche. En SSH, sudo dpkg --audit dit si une installation est restée à moitié faite."
+    },
+    "unreadTitle": "La fin de la mise à jour n'est pas connue",
+    "rebootTitle": "Redémarrage conseillé",
+    "rebootBody": "Un noyau plus récent est installé ({{newest}}) ; le NAS tourne encore sur {{running}}. Le nouveau sert après un redémarrage.",
+    "reboot": "Redémarrer le NAS",
+    "rebootConfirmBody": "Les partages et les applis sont coupés pendant le redémarrage, environ une minute. Une copie en cours est interrompue.",
+    "rebootConfirm": "Redémarrer maintenant",
+    "rebooting": "Le NAS redémarre. Cette page se reconnecte toute seule.",
+    "rebootTimeout": "Le NAS n'a pas redémarré dans les 5 minutes. Vérifie que rien ne le retient, puis réessaie.",
+    "checkFailedTitle": {
+      "signature": "La signature d'une source a été refusée",
+      "unreachable": "Une source de paquets n'a pas répondu",
+      "other": "La recherche de mises à jour a échoué"
+    },
+    "checkFailedBody": {
+      "signature": "apt n'a pas fait confiance à ce qu'une source de paquets a envoyé, et a gardé ses listes précédentes. Rien n'est jamais installé depuis une source qu'il ne peut pas vérifier. Si ça dure, la clé de la source a expiré ou la source a été modifiée.",
+      "unreachable": "Le NAS n'a pas pu joindre une source de paquets : pas d'Internet, ou la source est en panne. Ce qui est affiché vient de la dernière recherche réussie. NasBuster réessaie dans l'heure.",
+      "other": "apt a signalé un problème. Ce qui est affiché vient de la dernière recherche réussie. NasBuster réessaie dans l'heure."
+    },
+    "checkLogLabel": "Ce qu'apt a dit",
+    "readError": "La liste des mises à jour n'a pas pu être lue. NasBuster réessaie dans la minute.",
+    "notPackaged": "Ce NasBuster n'a pas été installé depuis son dépôt de paquets : il ne peut pas être mis à jour d'ici.",
+    "badge": "Réglages : une mise à jour de NasBuster est disponible",
+    "badgeInterrupted": "Réglages : une installation a été interrompue",
+    "jobs": {
+      "engine": "l'installation de Docker",
+      "initramfs": "la reconstruction de l'image de démarrage",
+      "app": "le déploiement d'une appli ({{name}})",
+      "import": "une copie vers {{name}}",
+      "replace": "le remplacement d'un disque ({{name}})",
+      "balance": "la restauration de la redondance ({{name}})",
+      "resync": "la vérification du pool {{name}}",
+      "update": "la recherche de mises à jour"
+    },
+    "ops": {
+      "system_set_hostname": "le changement du nom du NAS",
+      "system_set_timezone": "le changement du fuseau horaire",
+      "pool_create": "la création d'un pool",
+      "disk_wipe": "l'effacement d'un disque",
+      "config_restore": "la restauration de la configuration",
+      "import_mount": "l'ouverture d'un disque à copier",
+      "import_unmount": "la libération d'un disque copié",
+      "import_copy": "le lancement d'une copie",
+      "user_create": "la création d'un utilisateur",
+      "user_set_password": "un changement de mot de passe",
+      "user_delete": "la suppression d'un utilisateur",
+      "share_create": "la création d'un partage",
+      "share_delete": "la suppression d'un partage",
+      "apps_engine_install": "l'installation de Docker",
+      "apps_engine_remove": "la désinstallation de Docker",
+      "app_deploy": "le déploiement d'une application",
+      "app_action": "le démarrage ou l'arrêt d'une application",
+      "app_remove": "la suppression d'une application",
+      "app_orphan": "le nettoyage d'une application orpheline",
+      "app_update": "la mise à jour des images d'une application"
+    },
+    "demo": {
+      "title": "Simuler (démo)",
+      "hint": "Chaque bouton est suivi d'une recherche de mises à jour, comme si celle du jour était passée.",
+      "newupdate": "Publier une version",
+      "cutupdate": "Couper une installation",
+      "failcheck": "Prochaine recherche en échec",
+      "lockupdate": "Prochaine installation : verrou tenu",
+      "removeupdate": "Prochain NasBuster : retrait demandé"
+    }
   }
 }

@@ -1,0 +1,70 @@
+## 0.1.2
+
+**New**
+
+- Updates from the web interface: Settings → Updates shows what apt can upgrade, with the release notes of the proposed NasBuster version, and installs NasBuster alone or every package. No package is ever removed: when an upgrade would need that, the page names the package and says to run `sudo apt full-upgrade` over SSH. A restart is advised, with a button, when a newer kernel was installed. An update waits for a pool repair under way, and nothing it could cut starts while it installs. The first update you can install this way is the one after 0.1.2: get 0.1.2 itself with `sudo apt update && sudo apt upgrade`.
+- A "Start Docker" button on the Apps page and in the setup's Apps step, for when Docker stopped with its pool. Docker is started only when the pool that holds its data is mounted. If the system refuses because Docker was started too often within a minute, the page says to wait a minute.
+
+**Changed**
+
+- A share is never served from the SD card in its pool's place: while the pool is not mounted, Samba refuses connections to its shares. A share left out because something else sat where the pool should be raises a "Share not served" alert, and comes back by itself within 5 minutes once the pool is mounted.
+- A pool that is not mounted yet no longer keeps the shares of the other pools from being served.
+- After "Mount degraded", "Take back" or "Reassemble", the services that depend on the pool, such as Docker, are started again, as a boot would. Those that still do not run are named on the page.
+- At boot, when a parity pool misses a disk, the system starts it without that disk by itself after about 30 seconds. The page now says so and waits, instead of offering a degraded mount in the meantime.
+
+**Fixed**
+
+- A degraded mount of a parity pool is refused when its disks disagree on their places in the array, or when none of them can be read.
+- Long repairs (reassembly, degraded mount, take back) are no longer reported as failed by the web interface while they are still running.
+- Starting a parity repair on an array that is busy now says "busy" instead of failing.
+- A degraded mount re-reads the disks of a parity pool just before assembling it, and refuses if they changed.
+
+## 0.1.1
+
+**Changed**
+
+- Logs are now kept 90 days, then deleted: the activity log, which names accounts and IP addresses, is purged once a day, and the system journal gets the same age limit on top of its size limit. Nothing is purged for its age while the clock is not set by internet time.
+- After a configuration restore, the event journal says "configuration restored", with the date of the configuration brought back, instead of reporting an abrupt stop that never happened.
+- The health report warns when the system starts a desktop: a desktop session mounts USB disks by itself, behind the NAS's back. Use Raspberry Pi OS Lite.
+- Before and after a configuration restore, a reminder says that users created since the backup are gone, and what to do when Windows then refuses the shares without asking for a password.
+- After a parity pool is reassembled, the page says what was done and keeps it on screen: the disks that had fallen behind and were taken back, the disks that stayed outside, or why it failed and which services it left stopped.
+- A disk that is plugged in but not used by the pool is shown as "connected, outside the pool", no longer as "missing".
+- Repair cards work better with a keyboard or a screen reader: the name to type takes the focus when its form opens, and the result of a reassembly is announced.
+
+**Fixed**
+
+- Removing Docker or an app no longer logs a false "rollback step failed" warning.
+
+## 0.1.0
+
+First public beta.
+
+**What it does**
+
+- Guided setup from a browser, in English or French. The first administrator proves they own the machine with its local account.
+- Storage pools: Btrfs single disk, mirror and RAID10; parity with mdadm RAID5 or RAID6 under Btrfs. Checksums, a scrub every 30 days, self-healing mirrors.
+- Disk failures: detailed pool state, explicit degraded mount, guided replacement, automatic return to full redundancy, error counters reset after a clean scrub. A pool is never shown as healthy again until a scrub has checked the copies written while it was degraded.
+- Unplugged disks: a disk that comes back is taken back with one click (a parity member from its write-intent bitmap, without unmounting). A parity pool that lost more disks than it can tolerate, for example when a USB hub loses power, can be reassembled once all its disks are back; its parity is then repaired and checked.
+- Boot: a missing disk no longer delays startup, and scrubs, replacements and parity repairs keep running across service restarts and updates.
+- Disks: safe erase (refused for a mounted, system or pool disk), detection of disks only half erased by another tool.
+- SD card loss: pools are recognized and imported after a reinstall; the configuration is backed up daily on every pool and restored with the same users, passwords and IDs. Each installation rotates only its own backups, so a fresh install never deletes the backups of the one it replaces, and the setup offers to restore before creating any user.
+- Users and IDs: account and group numbers are never given twice, not even after a deletion, so a new account never inherits the files of an old one.
+- Administrator password: change it in Settings, reset a forgotten one with the machine's local account from the sign-in page, or with `sudo nasbusterd -reset-admin` on the device.
+- SMB shares: NAS users with read/write or read-only rights, hourly snapshots shown as Windows Previous Versions (24 hourly, 7 daily, 4 weekly, 6 monthly), Time Machine shares, recycle bin, network discovery. Reads and writes reach the full speed of gigabit Ethernet on a Raspberry Pi 5.
+- Import: copy data from an old NAS disk (a whole RAID array included) or a USB drive to a share, without ever writing to the source.
+- Apps: Docker installed on demand, with its data on a pool and never on the SD card; Compose apps with logs, updates and removal; a catalog with Portainer CE (its setup token is shown) and Uptime Kuma 2. Deleting an app's data keeps a read-only snapshot for 7 days. Docker never recreates a missing app folder empty, and leftover containers are shown so they can be stopped and removed. After a reinstall, Docker is offered the pool that already holds its data.
+- Alerts: pool health, power supply, temperature, SMART, and free space on pools and the SD card (85 % and 95 %), notified once per change by ntfy or webhook.
+- Failure log: disk and pool events with their exact time (recomputed once the clock syncs), unclean shutdowns, and an explanation of each event in English and French. The system journal is kept on disk by default.
+- HTTPS with a self-signed certificate, renewed when the name or address changes, with its fingerprint shown.
+
+**Install**
+
+Packages for arm64 (Raspberry Pi 4 and 5) and amd64, from a signed APT repository. See the install page.
+
+**Known limits of this beta**
+
+- Tested on the real kernel in a lab and on a Raspberry Pi 5 (USB unplugs, a USB hub losing power, SD card loss). The Raspberry Pi 4 has not been tested on real hardware yet.
+- Time Machine shares have not been tested with a real Mac yet.
+- Updates are done with apt for now, not yet from the web interface.
+- Audit logs are not purged yet; a 90-day limit comes in the next release.
+- No off-site backup or e-mail alerts yet.

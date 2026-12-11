@@ -134,6 +134,12 @@ func (s Share) Validate() error {
 	return nil
 }
 
+// MountCheck is the command smbd runs as root before each connection to a
+// share, followed by the pool's mount point: it succeeds only when a Btrfs is
+// mounted exactly there (exit 1 otherwise, as findmnt answers "nothing").
+// smbd runs it through /bin/sh: nothing in it may come from a user.
+const MountCheck = "/usr/bin/findmnt -n -t btrfs --mountpoint "
+
 // ErrDuplicateShare is returned when two shares have the same name.
 var ErrDuplicateShare = errors.New("duplicate share name")
 
@@ -162,6 +168,13 @@ func Render(shares []Share) (string, error) {
 		sort.Strings(write)
 		fmt.Fprintf(&b, "\n[%s]\n", s.Name)
 		fmt.Fprintf(&b, "   path = %s\n", SharePath(s.Pool, s.Name))
+		// R27: refuse the connection unless the pool's Btrfs is mounted. A
+		// share of a pool that is down stays here (smbApply), and smbd serves
+		// a folder as soon as it exists: one created on the SD card under the
+		// empty mount point, or another file system mounted there, would be
+		// served in the pool's place. Any failure of the check refuses (seen
+		// in the lab: tools/lab/probe-smbmount.sh). The pool name is validated.
+		fmt.Fprintf(&b, "   root preexec = %s%s\n   root preexec close = yes\n", MountCheck, storage.MountPoint(s.Pool))
 		if len(valid) == 0 {
 			// Nobody may connect: an explicit, impossible requirement rather
 			// than an empty list (which would mean "everyone").

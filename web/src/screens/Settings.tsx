@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Settings: language (saved to the account), theme (this browser), data protection
-// (snapshots, scrub), notifications (ntfy, webhook), configuration backup, account facts.
+// (snapshots, scrub), notifications (ntfy, webhook), updates, configuration backup, account facts.
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ChangePassword, PasswordResetSetting } from '../components/AccountSecurity'
@@ -11,6 +11,7 @@ import { Notice } from '../components/Notice'
 import { NotificationsSettings } from '../components/NotificationsSettings'
 import { ProtectionSettings } from '../components/ProtectionSettings'
 import { LanguageToggle } from '../components/Toggles'
+import { UpdateSettings } from '../components/UpdateSettings'
 import { Container, PageHeader, SectionTitle } from '../components/Typography'
 import { cn } from '../lib/cn'
 import { useDocumentTitle, useHashScroll } from '../lib/hooks'
@@ -92,6 +93,12 @@ export default function Settings() {
           <SectionTitle id="set-notifications" title={t('settings.notificationsTitle')} />
           <p className="max-w-2xl text-muted-foreground">{t('settings.notificationsHint')}</p>
           <NotificationsSettings />
+        </section>
+
+        <section id="updates" aria-labelledby="set-updates" className="flex scroll-mt-6 flex-col gap-6">
+          <SectionTitle id="set-updates" title={t('settings.updatesTitle')} />
+          <p className="max-w-2xl text-muted-foreground">{t('settings.updatesHint')}</p>
+          <UpdateSettings />
         </section>
 
         <section id="config-backup" aria-labelledby="set-backup" className="flex scroll-mt-6 flex-col gap-6">

@@ -31,6 +31,11 @@ const (
 	LocateJob   = "locate" // a disk read continuously so that its LED blinks
 	// InitramfsJob rebuilds the initramfs after mdadm.conf changed (ADR-0033).
 	InitramfsJob = "initramfs"
+	// Updates from the interface (ADR-0041): the installation itself, and the
+	// two steps that need the network, which the helper does not have.
+	UpdateJob        = "update"         // apt-get upgrade, or dpkg --configure -a
+	UpdateRefreshJob = "update-refresh" // apt-get update
+	UpdateNotesJob   = "update-notes"   // apt-get download, for the release notes
 	// MaxCompose bounds a compose file (bytes).
 	MaxCompose = 64 << 10
 )
@@ -153,7 +158,7 @@ func JobUnit(job string) string { return "cwnsb-job-" + job + ".service" }
 
 // ValidJob checks a job name.
 func ValidJob(job string) bool {
-	if job == EngineJob || job == LocateJob {
+	if job == EngineJob || job == LocateJob || job == UpdateJob || job == UpdateRefreshJob {
 		return true
 	}
 	if share, ok := strings.CutPrefix(job, "import-"); ok {
@@ -230,9 +235,15 @@ type Job struct {
 	State      string   `json:"state"` // none, running, succeeded, failed
 	ExitStatus int      `json:"exitStatus"`
 	Log        []string `json:"log"`
+	// Invocation names this run of the unit in the journal: a unit started
+	// again under the same name keeps the lines of its earlier runs.
+	Invocation string `json:"-"`
 }
 
-// ParseJob reads `systemctl show -p LoadState,ActiveState,Result,ExecMainStatus`.
+// JobProperties is what ParseJob reads from `systemctl show -p`.
+const JobProperties = "LoadState,ActiveState,Result,ExecMainStatus,InvocationID"
+
+// ParseJob reads `systemctl show -p` JobProperties.
 func ParseJob(text string) Job {
 	kv := map[string]string{}
 	for _, line := range strings.Split(text, "\n") {
@@ -242,6 +253,9 @@ func ParseJob(text string) Job {
 	}
 	j := Job{State: "none", Log: []string{}}
 	j.ExitStatus, _ = strconv.Atoi(kv["ExecMainStatus"])
+	if id := kv["InvocationID"]; validInvocation(id) {
+		j.Invocation = id
+	}
 	switch {
 	case kv["LoadState"] == "not-found" || kv["ActiveState"] == "":
 	case kv["ActiveState"] == "activating" || kv["ActiveState"] == "deactivating" || kv["ActiveState"] == "reloading":
@@ -252,6 +266,19 @@ func ParseJob(text string) Job {
 		j.State = "succeeded"
 	}
 	return j
+}
+
+// validInvocation: 32 hexadecimal digits, as systemd writes an invocation.
+func validInvocation(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ProjectStatus is one line of `docker compose ls --all --format json`.

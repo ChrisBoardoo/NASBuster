@@ -148,6 +148,7 @@ type PoolStatus struct {
 	MissingDevices   int            `json:"missingDevices"`   // expected disks that are absent
 	MountedDegraded  bool           `json:"mountedDegraded"`  // mounted with -o degraded
 	CanMountDegraded bool           `json:"canMountDegraded"` // unmounted because a disk is missing
+	StartingDegraded bool           `json:"startingDegraded"` // parity: Debian runs the array degraded in a moment (mdadm-last-resort), nothing to click
 	MixedProfiles    bool           `json:"mixedProfiles"`    // chunks left without redundancy
 	Replace          *ReplaceStatus `json:"replace"`
 	Balance          *BalanceStatus `json:"balance"`
