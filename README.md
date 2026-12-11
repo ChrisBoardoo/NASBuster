@@ -8,7 +8,7 @@
 
 **English** · [Français](README_FR.md)
 
-**Status: public beta (v0.1).** Test it on a Pi that does not hold your only copy of anything.
+**Status: public beta, version 0.1.3** ([what's new](https://github.com/ChrisBoardoo/NASBuster/releases/latest)). Test it on a Pi that does not hold your only copy of anything.
 
 NasBuster sits between OpenMediaVault and TrueNAS:
 
@@ -25,6 +25,7 @@ NasBuster sits between OpenMediaVault and TrueNAS:
 - **Shares**: SMB with per-user rights, hourly snapshots exposed as Windows *Previous Versions*, Time Machine, recycle bin, network discovery.
 - **Import**: copy data from an old NAS disk or a USB drive, read-only.
 - **Apps**: Docker installed on demand with its data on a pool, Compose apps, a small catalog (Portainer CE, Uptime Kuma).
+- **Updates** from the web interface: release notes shown before you install, and no package is ever removed.
 - **Alerts**: pool health, power, temperature and SMART, sent once per change by ntfy or webhook.
 - **HTTPS** with a self-signed certificate whose fingerprint is shown.
 
@@ -102,6 +103,10 @@ sudo nasbusterd -print-tls-fingerprint
 The setup then guides you: you prove you own the machine with the Pi's own login account (a member of the `sudo` group), create the NAS administrator, then a pool, a user and a first share.
 
 ## Update
+
+From the web interface: **Settings → Updates** shows what can be upgraded, with the release notes of the new NasBuster version, and installs it.
+
+Or over SSH, and from versions before 0.1.2:
 
 ```bash
 sudo apt update && sudo apt upgrade

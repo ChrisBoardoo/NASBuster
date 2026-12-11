@@ -368,7 +368,17 @@ func (s *Scheduler) clockTrusted() bool {
 }
 
 func (s *Scheduler) audit(ctx context.Context, action, target, res, detail string) {
-	_ = s.Store.Audit(ctx, store.AuditEntry{Actor: "scheduler", Action: action, Target: target, Result: res, Detail: detail})
+	writeAudit(ctx, s.Store, s.logger(), store.AuditEntry{Actor: "scheduler", Action: action, Target: target, Result: res, Detail: detail})
+}
+
+// writeAudit writes one line of the activity log. A line that cannot be
+// written goes to the daemon's journal, with what it said, rather than
+// nowhere (R46).
+func writeAudit(ctx context.Context, st *store.Store, logger *slog.Logger, e store.AuditEntry) {
+	if err := st.Audit(ctx, e); err != nil {
+		logger.Warn("could not write to the activity log", "actor", e.Actor, "action", e.Action, "target", e.Target,
+			"result", e.Result, "detail", e.Detail, "err", err)
+	}
 }
 
 func result(errs []string) string {

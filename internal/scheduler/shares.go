@@ -139,9 +139,7 @@ func applyLocked(ctx context.Context, st *store.Store, hc helper.Client, desired
 		}
 		e.Target, e.Result, e.Detail = strings.Join(back, ", "), "ok", "served again"
 	}
-	if err := st.Audit(ctx, e); err != nil {
-		slog.Warn("could not write to the activity log", "action", e.Action, "err", err)
-	}
+	writeAudit(ctx, st, slog.Default(), e)
 	return res, nil
 }
 

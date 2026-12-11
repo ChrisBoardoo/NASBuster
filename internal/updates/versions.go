@@ -26,6 +26,30 @@ func CompareVersions(a, b string) int {
 	return compareParts(ra, rb)
 }
 
+// Newer tells whether a is a newer version than b. A version dpkg would not
+// read is never newer, and nothing is newer than it (R43): CompareVersions
+// reads a bad epoch as 0, which is fine for ordering what apt gave, not for
+// deciding to install.
+func Newer(a, b string) bool {
+	return readable(a) && readable(b) && CompareVersions(a, b) > 0
+}
+
+// readable is what dpkg's parseversion accepts: an epoch, when there is one,
+// that is a number it can hold, an upstream version that is not empty, and a
+// revision, when there is a hyphen, that is not empty either.
+func readable(v string) bool {
+	if e, rest, ok := strings.Cut(v, ":"); ok {
+		if n, err := strconv.ParseInt(e, 10, 32); err != nil || n < 0 {
+			return false
+		}
+		v = rest
+	}
+	if i := strings.LastIndexByte(v, '-'); i >= 0 {
+		return i > 0 && i < len(v)-1
+	}
+	return v != ""
+}
+
 // splitVersion cuts [epoch:]upstream[-revision].
 func splitVersion(v string) (epoch int, upstream, revision string) {
 	if e, rest, ok := strings.Cut(v, ":"); ok {

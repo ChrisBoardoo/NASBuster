@@ -47,5 +47,21 @@ func TestCompareVersions(t *testing.T) {
 		if got := CompareVersions(c.b, c.a); got != -c.want {
 			t.Errorf("CompareVersions(%q, %q) = %d, want %d", c.b, c.a, got, -c.want)
 		}
+		if got := Newer(c.a, c.b); got != (c.want > 0) {
+			t.Errorf("Newer(%q, %q) = %v", c.a, c.b, got)
+		}
+	}
+}
+
+// A version dpkg would not read is never newer, on either side (R43): an
+// epoch that is not a number read as 0 would have made "x:1.0" equal "1.0",
+// and "x:9.0" newer than "1.0".
+func TestNewerRefusesWhatDpkgWouldNotRead(t *testing.T) {
+	for _, bad := range []string{"", "x:1.0", ":1.0", "1:", "-1:1.0", "99999999999999999999:1.0", "1.0-", "-1"} {
+		for _, other := range []string{"0.1.2", "0~", "99:9"} {
+			if Newer(bad, other) || Newer(other, bad) {
+				t.Errorf("Newer(%q, %q) or Newer(%q, %q) is true", bad, other, other, bad)
+			}
+		}
 	}
 }

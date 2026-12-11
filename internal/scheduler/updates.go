@@ -5,6 +5,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -97,8 +98,7 @@ type UpdateResult struct {
 // Available tells whether apt would install a newer NasBuster: newer in
 // Debian's order, not merely different (a pin can propose an older one).
 func (u UpdateState) Available() bool {
-	return u.Status.Installed != "" && u.Status.Candidate != "" &&
-		updates.CompareVersions(u.Status.Candidate, u.Status.Installed) > 0
+	return updates.Newer(u.Status.Candidate, u.Status.Installed)
 }
 
 // InFlight tells whether something is expected to change soon: the page
@@ -309,7 +309,7 @@ func settleUpdate(ctx context.Context, st *store.Store, state *UpdateState, now 
 		}
 		detail += ")"
 	}
-	_ = st.Audit(ctx, store.AuditEntry{Actor: p.Actor, Action: "system.update", Target: p.Action, Result: result, Detail: detail})
+	writeAudit(ctx, st, slog.Default(), store.AuditEntry{Actor: p.Actor, Action: "system.update", Target: p.Action, Result: result, Detail: detail})
 	state.Pending, state.Last = nil, res
 }
 
@@ -323,7 +323,7 @@ func unreadEnd(ctx context.Context, st *store.Store, state *UpdateState, now tim
 	p := state.Pending
 	if p.Unread++; p.Unread >= updateUnreadTries {
 		res := &UpdateResult{Action: p.Action, From: p.From, Failure: FailUnread, At: now.Unix()}
-		_ = st.Audit(ctx, store.AuditEntry{Actor: p.Actor, Action: "system.update", Target: p.Action, Result: "error",
+		writeAudit(ctx, st, slog.Default(), store.AuditEntry{Actor: p.Actor, Action: "system.update", Target: p.Action, Result: "error",
 			Detail: p.Action + " (" + FailUnread + " after " + strconv.Itoa(p.Unread) + " tries)"})
 		state.Pending, state.Last = nil, res
 	}

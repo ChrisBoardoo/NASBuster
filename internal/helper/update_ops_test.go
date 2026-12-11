@@ -63,6 +63,8 @@ type updateEnv struct {
 	runs    map[string]int      // unit -> how many times it was started
 	// showFails: systemd cannot describe these units (a bus that times out).
 	showFails map[string]bool
+	// stopFails: systemctl stop fails on these units, and they keep running.
+	stopFails map[string]bool
 	started   [][]string // every systemd-run
 	policy    string
 	sim       sysexec.Result // apt-get -s upgrade --with-new-pkgs
@@ -78,7 +80,7 @@ type updateEnv struct {
 func newUpdateEnv(t *testing.T) *updateEnv {
 	t.Helper()
 	e := &updateEnv{t: t, run: sysexec.NewFake(), files: NewMemFiles(), units: map[string]string{}, journal: map[string][]string{},
-		past: map[string][]string{}, runs: map[string]int{}, showFails: map[string]bool{},
+		past: map[string][]string{}, runs: map[string]int{}, showFails: map[string]bool{}, stopFails: map[string]bool{},
 		policy: policyText("0.1.2", "0.1.3"),
 		sim:    sysexec.Result{Stdout: []byte(aptOutput(t, "simulate: nothing but a package kept back"))},
 		full:   sysexec.Result{Stdout: []byte(aptOutput(t, "simulate: dist-upgrade removes"))},
@@ -145,6 +147,11 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 		switch {
 		case slices.Equal(args, []string{"--no-block", "reboot"}):
 			e.reboots++
+		case args[0] == "stop" && e.stopFails[args[1]]:
+			return sysexec.Result{ExitCode: 1, Stderr: []byte("Failed to stop " + args[1] + ": Connection timed out")}, nil
+		// The real reset-failed leaves a unit at work alone: it only clears a
+		// failed one.
+		case args[0] == "reset-failed" && (e.units[args[1]] == "activating" || e.units[args[1]] == "active"):
 		case args[0] == "stop" || args[0] == "reset-failed":
 			if _, ok := e.units[args[1]]; !ok {
 				return sysexec.Result{ExitCode: 5, Stderr: []byte("Failed to stop " + args[1] + ": Unit " + args[1] + " not loaded.")}, nil
@@ -421,6 +428,30 @@ func TestUpdateStartCountsThePackages(t *testing.T) {
 	if got := start(e, updates.ActionNasBuster); got.Planned != nil {
 		t.Fatalf("started = %+v", got)
 	}
+
+	// The count is a simulation of a few seconds on a Pi: it runs before
+	// the update lock, which a pool operation may be waiting for (R44).
+	e = newUpdateEnv(t)
+	e.sim = sysexec.Result{Stdout: []byte(aptOutput(t, "simulate: upgrade --with-new-pkgs"))}
+	held := false
+	e.run.Handle("apt-get", func(args []string) (sysexec.Result, error) {
+		held = held || len(e.ops.updateMu.ch) > 0
+		return e.sim, nil
+	})
+	if got := start(e, updates.ActionSystem); got.Planned == nil || *got.Planned != 2 || held {
+		t.Fatalf("started = %+v, simulated under the update lock: %v", got, held)
+	}
+	// A request refused anyway does not pay for the simulation.
+	e = newUpdateEnv(t)
+	e.units[apps.JobUnit(apps.EngineJob)] = "activating"
+	simulated := false
+	e.run.Handle("apt-get", func(args []string) (sysexec.Result, error) {
+		simulated = true
+		return e.sim, nil
+	})
+	if _, err := e.ops.Dispatch(context.Background(), Request{Op: OpUpdateStart, Args: json.RawMessage(`{"action":"system"}`)}); err == nil || err.Code != CodeSystemBusy || simulated {
+		t.Fatalf("refused request: %v, simulated %v", err, simulated)
+	}
 }
 
 // dpkg writes its progress with carriage returns, in one journal line of
@@ -580,6 +611,34 @@ func TestUpdateRefresh(t *testing.T) {
 		t.Errorf("unexplained failure: %+v", st.Refresh)
 	}
 
+	// The lists are rewritten: a download of the release notes under way
+	// would read them half way (R42). It is stopped; the page asks again,
+	// and the notes wait for the end of the search.
+	e3 := newUpdateEnv(t)
+	notes := apps.JobUnit(apps.UpdateNotesJob)
+	e3.units[notes] = "activating"
+	if _, err := e3.ops.Dispatch(context.Background(), Request{Op: OpUpdateRefresh}); err != nil || len(e3.started) != 1 {
+		t.Fatalf("refresh during the notes: %v, started %v", err, e3.started)
+	}
+	if _, ok := e3.units[notes]; ok {
+		t.Error("the download of the notes still runs during the search")
+	}
+	// A finished download is left alone: its package is read next time.
+	e4 := newUpdateEnv(t)
+	e4.units[notes] = "active"
+	if _, err := e4.ops.Dispatch(context.Background(), Request{Op: OpUpdateRefresh}); err != nil || e4.units[notes] != "active" {
+		t.Errorf("finished notes: %v, unit %q", err, e4.units[notes])
+	}
+
+	// The download cannot be stopped: no search either, apt-get download
+	// would read the lists half way (independent review of R42).
+	e5 := newUpdateEnv(t)
+	e5.units[notes] = "activating"
+	e5.stopFails[notes] = true
+	if _, err := e5.ops.Dispatch(context.Background(), Request{Op: OpUpdateRefresh}); err == nil || err.Code != CodeSystemBusy || len(e5.started) != 0 {
+		t.Errorf("refresh with a download that does not stop: %v, started %v", err, e5.started)
+	}
+
 	// Not while an update installs.
 	e2 := newUpdateEnv(t)
 	e2.units[apps.JobUnit(apps.UpdateJob)] = "activating"
@@ -708,6 +767,24 @@ func TestUpdateNotesRefusalsAndFailures(t *testing.T) {
 	}
 	if e.files.Exists(updateNotesDir + "/nasbuster_0.1.25_arm64.deb") {
 		t.Error("the other package stayed")
+	}
+
+	// The search for updates rewrites the lists: the download waits for its
+	// end, without an error, and starts at the next call (R42).
+	e = newUpdateEnv(t)
+	e.units[apps.JobUnit(apps.UpdateRefreshJob)] = "activating"
+	if res, err := ask(e, "0.1.3"); err != nil || res.State != "running" || len(e.started) != 0 {
+		t.Errorf("during the search: %+v %v, started %v", res, err, e.started)
+	}
+	e.units[apps.JobUnit(apps.UpdateRefreshJob)] = "active"
+	if res, err := ask(e, "0.1.3"); err != nil || res.State != "running" || len(e.started) != 1 {
+		t.Errorf("after the search: %+v %v, started %v", res, err, e.started)
+	}
+	// systemd cannot say whether the search runs: no download.
+	e = newUpdateEnv(t)
+	e.showFails[apps.JobUnit(apps.UpdateRefreshJob)] = true
+	if _, err := ask(e, "0.1.3"); err == nil || len(e.started) != 0 {
+		t.Errorf("search state unknown: %v, started %v", err, e.started)
 	}
 
 	// A package without notes (built before them): an empty text, no error.

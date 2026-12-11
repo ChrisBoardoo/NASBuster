@@ -1,3 +1,18 @@
+## 0.1.3
+
+A small maintenance release, and the first one you can install from Settings → Updates.
+
+**Fixed**
+
+- The release notes of a new version are never downloaded while the search for updates rewrites apt's lists: a search under way makes them wait, and a download under way is stopped and started again after it.
+- A version that dpkg would not read is never offered as an update.
+- A pool operation no longer waits behind the counting of packages when "Update the system" starts.
+- When a line cannot be written to the activity log, it goes to NasBuster's system journal instead of being lost.
+
+**Documentation**
+
+- The READMEs name the published version, and describe updates from the web interface.
+
 ## 0.1.2
 
 **New**

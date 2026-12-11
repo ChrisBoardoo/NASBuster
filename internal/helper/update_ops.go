@@ -312,6 +312,23 @@ func (o *Ops) updateRefresh(ctx context.Context) (map[string]bool, *Error) {
 	} else if state == "running" {
 		return nil, errorf(CodeJobRunning, "an update is running")
 	}
+	// The lists are about to be rewritten: a download of the release notes
+	// would read them half way (R42). It is stopped; the page asks for the
+	// notes again, and they wait for the end of the search (updateNotes).
+	// Both decide under updateMu.
+	if state, err := o.jobState(ctx, apps.UpdateNotesJob); err != nil {
+		return nil, err
+	} else if state == "running" {
+		o.forgetUnit(ctx, apps.JobUnit(apps.UpdateNotesJob))
+		// forgetUnit only logs a stop that failed: seen again, and a
+		// download still at work refuses the search (the scheduler asks
+		// again later). No answer is no.
+		if state, err := o.jobState(ctx, apps.UpdateNotesJob); err != nil {
+			return nil, err
+		} else if state == "running" {
+			return nil, errorf(CodeSystemBusy, "the release notes are still being downloaded").with(map[string]any{"jobs": []string{apps.UpdateNotesJob}})
+		}
+	}
 	if err := o.startUnit(ctx, apps.UpdateRefreshJob, "CrossWax NasBuster "+apps.UpdateRefreshJob, "", installEnv, nil, nil,
 		[]string{aptGetBin, "update", "--error-on=any", "-o", "DPkg::Lock::Timeout=120"}); err != nil {
 		return nil, err
@@ -416,6 +433,26 @@ func (o *Ops) updateStart(ctx context.Context, a UpdateStartArgs) (UpdateStarted
 	if cmd == nil {
 		return none, errorf(CodeInvalidArgs, "unknown update action")
 	}
+	// Only for the activity log: how many packages "update the system"
+	// installs, by the simulation the page reads. A few seconds on a Pi, so
+	// before the lock a pool operation may be waiting for (R44). A
+	// simulation that fails does not stop the update (apt says why itself,
+	// in the unit's journal).
+	var planned *int
+	if a.Action == updates.ActionSystem {
+		// The cheap refusals first, so that a request refused anyway does
+		// not pay for the simulation (independent review). They are asked
+		// again under the lock: this answer decides nothing.
+		if err := o.refuseIfBusy(ctx); err != nil {
+			return none, err
+		}
+		if plan, err := o.simulate(ctx, "upgrade", "--with-new-pkgs"); err == nil {
+			n := len(plan.Changes)
+			planned = &n
+		} else {
+			o.logger().Warn("could not count the packages of the update", "err", err.Message)
+		}
+	}
 	if err := o.updateMu.lock(ctx); err != nil {
 		return none, err
 	}
@@ -451,17 +488,7 @@ func (o *Ops) updateStart(ctx context.Context, a UpdateStartArgs) (UpdateStarted
 	if a.Action == updates.ActionNasBuster && !newerCandidate(installed, candidate) {
 		return none, errorf(CodeUpdateNothing, "NasBuster is up to date")
 	}
-	started := UpdateStarted{Started: true, Installed: installed}
-	if a.Action == updates.ActionSystem {
-		// Only for the activity log: a simulation that fails does not stop
-		// the update (apt says why itself, in the unit's journal).
-		if plan, err := o.simulate(ctx, "upgrade", "--with-new-pkgs"); err == nil {
-			n := len(plan.Changes)
-			started.Planned = &n
-		} else {
-			o.logger().Warn("could not count the packages of the update", "err", err.Message)
-		}
-	}
+	started := UpdateStarted{Started: true, Installed: installed, Planned: planned}
 	if err := o.startUnit(ctx, apps.UpdateJob, "CrossWax NasBuster update ("+a.Action+")", "", installEnv, nil, nil, cmd); err != nil {
 		return none, err
 	}
@@ -471,7 +498,7 @@ func (o *Ops) updateStart(ctx context.Context, a UpdateStartArgs) (UpdateStarted
 // newerCandidate: apt would install a newer NasBuster. Never an older one,
 // which apt proposes only when a pin above 1000 asks for it.
 func newerCandidate(installed, candidate string) bool {
-	return installed != "" && candidate != "" && updates.CompareVersions(candidate, installed) > 0
+	return updates.Newer(candidate, installed)
 }
 
 // notesPackage finds the downloaded package of a version in the notes folder
@@ -552,6 +579,22 @@ func (o *Ops) updateNotes(ctx context.Context, a UpdateNotesArgs) (UpdateNotes, 
 			return out, nil
 		}
 		// The package of another version: start again.
+	}
+	// Not while the search for updates rewrites the lists apt-get download
+	// reads (R42): wait for its end, the page asks again. Decided under
+	// updateMu, as the search is started, so that it cannot start between
+	// this answer and the download. Taken after notesMu, never before it.
+	// startUnit below takes updateMu itself for a job an update would cut
+	// (cutByUpdate): the notes are not one, or this would wait for ever
+	// (ctxMutex is not reentrant). TestUpdateNotes would hang.
+	if err := o.updateMu.lock(ctx); err != nil {
+		return UpdateNotes{}, err
+	}
+	defer o.updateMu.unlock()
+	if state, err := o.jobState(ctx, apps.UpdateRefreshJob); err != nil {
+		return UpdateNotes{}, err
+	} else if state == "running" {
+		return out, nil
 	}
 	if err := o.clearNotes(ctx); err != nil {
 		return UpdateNotes{}, err
